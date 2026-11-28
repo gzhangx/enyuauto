@@ -4,6 +4,7 @@ import {
     downloadDriveItemContent,
     listFolderFiles,
     listMatchingSubfolderFiles,
+    type SharePointFileRef,
     type SiblingFileInfo,
 } from './msGraphConfig';
 
@@ -30,8 +31,27 @@ export type PublishArticleSearch = PublishArticleText & {
 const META_LINE = /^(作者|日期|类别|Author|Date|Category|称呼)[：:\s]/i;
 const STOP_START = /^(我们|他们|她们|你们|这个|那个|一个|可以|因为|所以|如果|但是|然而|不是|自己|这样|那样|什么|怎么|没有|已经|还是|或者|以及|并且|因此|于是|就是|也是|还要)/;
 
+const PUBLISH_LICENSE = '《恩语》发布授权许可';
+
 function pickSignedPdf(files: SiblingFileInfo[]): SiblingFileInfo | undefined {
     return files.find((file) => /_signed\.pdf$/i.test(file.name));
+}
+
+function compactHead(text: string, length = 160): string {
+    return collapseCjkSpaces(text).replace(/\s+/g, '').slice(0, length);
+}
+
+function openingHasPublishLicense(text: string): boolean {
+    return compactHead(text, 400).includes(PUBLISH_LICENSE);
+}
+
+function nameLooksLikeLicensePdf(name: string): boolean {
+    const compact = name.replace(/\s+/g, '');
+    return /\.pdf$/i.test(name) && (compact.includes('发布授权许可') || compact.includes('文章开头'));
+}
+
+function pickPdf(files: SiblingFileInfo[]): SiblingFileInfo | undefined {
+    return pickSignedPdf(files) || files.find((file) => /\.pdf$/i.test(file.name));
 }
 
 function pickDocx(files: SiblingFileInfo[]): SiblingFileInfo | undefined {
@@ -40,10 +60,10 @@ function pickDocx(files: SiblingFileInfo[]): SiblingFileInfo | undefined {
 
 async function extractDocxText(buffer: ArrayBuffer): Promise<string> {
     const result = await mammoth.extractRawText({ arrayBuffer: buffer });
-    return (result.value || '')
+    return collapseCjkSpaces((result.value || '')
         .replace(/[ \t]+/g, ' ')
         .replace(/\n{3,}/g, '\n\n')
-        .trim();
+        .trim());
 }
 
 async function listPublishFiles(msToken: string, mainFolder: string): Promise<SiblingFileInfo[]> {
@@ -79,15 +99,99 @@ async function extractPdfText(buffer: ArrayBuffer): Promise<string> {
         const text = parts.join('').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
         if (text) pages.push(text);
     }
-    return pages.join('\n\n').trim();
+    return collapseCjkSpaces(pages.join('\n\n').trim());
+}
+
+async function extractPdfOpening(buffer: ArrayBuffer): Promise<string> {
+    const task = getDocument({ data: new Uint8Array(buffer) });
+    const pdf = await task.promise;
+    const page = await pdf.getPage(1);
+    const content = await page.getTextContent();
+    const text = content.items
+        .map((item) => ('str' in item ? item.str : ''))
+        .join('');
+    return collapseCjkSpaces(text);
+}
+
+/** `*_signed.pdf`, or a PDF whose name or opening is 《恩语》发布授权许可. */
+export async function pickDefaultPublishSample(
+    msToken: string,
+    files: SiblingFileInfo[],
+): Promise<SiblingFileInfo | undefined> {
+    const signed = pickSignedPdf(files);
+    if (signed) return signed;
+    const named = files.find((file) => nameLooksLikeLicensePdf(file.name));
+    if (named) return named;
+    for (const file of files) {
+        if (!/\.pdf$/i.test(file.name)) continue;
+        try {
+            const opening = await extractPdfOpening(await downloadDriveItemContent(msToken, file));
+            if (openingHasPublishLicense(opening)) return file;
+        } catch {
+            // Unreadable PDF is not the 范本.
+        }
+    }
+    return undefined;
+}
+
+/** PDF/docx extraction often inserts a space between every Chinese character. */
+function collapseCjkSpaces(text: string): string {
+    return text.replace(/([\u4e00-\u9fff])[ \t]+(?=[\u4e00-\u9fff])/g, '$1');
+}
+
+function compactText(value: string): string {
+    return value.replace(/\s+/g, '').trim();
+}
+
+/** The signed PDF starts with the 《恩语》 publish-permission form, not the article. */
+function isAuthorizationSentence(text: string): boolean {
+    const compact = compactText(text);
+    if (!compact) return false;
+    if (/发布授权许可|我授权|非独家|免版税|保留版权|保留本文/.test(compact)) return true;
+    return /Iauthorize|royalty-?free|non-?exclusive|noncommercialministry|retainthecopyright|AIgeneratednarration|WordsofBlessing|AtlantaChineseChristian/i.test(compact);
+}
+
+/** English clauses of that form, before the article starts. "to publish…", "digital publications…". */
+function isLeadingLicenseFragment(text: string): boolean {
+    const compact = compactText(text);
+    const chinese = (compact.replace(/恩语/g, '').match(/[\u4e00-\u9fff]/g) || []).length;
+    if (chinese >= 8) return false;
+    return /publish|authoriz|copyright|ministry|narration|perpetual|exclusive|royalty|distribut|publication|Blessing/i.test(compact);
+}
+
+function stripAuthorization(text: string): string {
+    const source = collapseCjkSpaces(text);
+    const parts = source.split(/(?<=[。！？\n])/);
+    let skippingLeading = true;
+    const kept: string[] = [];
+    for (const part of parts) {
+        if (!compactText(part)) continue;
+        if (isAuthorizationSentence(part) || (skippingLeading && isLeadingLicenseFragment(part))) {
+            continue;
+        }
+        skippingLeading = false;
+        kept.push(part);
+    }
+    const result = kept.join('').trim();
+    return result || source;
+}
+
+function sameCompact(a: string, b: string): boolean {
+    return !!a && !!b && compactText(a) === compactText(b);
 }
 
 function categoryFromArticle(text: string): string {
-    const match = text.match(/(?:类别|Category)\s*[：:]\s*([^\n\r]{2,20})/i);
+    const match = collapseCjkSpaces(text).match(/(?:类别|Category)\s*[：:]\s*([^\n\r]{2,20})/i);
     return (match?.[1] || '').replace(/\s+/g, ' ').trim();
 }
 
+/** Drop 弟兄/姐妹 so a name still matches the author's other posts. */
+function bareAuthorName(author: string): string {
+    return author.replace(/\s+/g, '').replace(/(弟兄|姐妹|姊妹|传道|牧师|师母|长老)$/, '').trim();
+}
+
 export function extractArticleSearchTerms(text: string, meta: ArticleMeta = {}): string[] {
+    const source = stripAuthorization(text);
     const terms: string[] = [];
     const seen = new Set<string>();
     const add = (raw: string) => {
@@ -98,25 +202,27 @@ export function extractArticleSearchTerms(text: string, meta: ArticleMeta = {}):
         terms.push(value);
     };
 
-    add(categoryFromArticle(text));
-    for (const match of text.matchAll(/《([^》]{2,20})》/g)) {
+    add(meta.category || '');
+    add(categoryFromArticle(source));
+    add(bareAuthorName(meta.author || ''));
+    for (const match of source.matchAll(/《([^》]{2,20})》/g)) {
+        if (match[1] === '恩语') continue;
         add(match[1]);
     }
 
     const title = (meta.title || '').replace(/\s+/g, '').trim();
-    const author = (meta.author || '').replace(/\s+/g, '').trim();
-    const body = text
+    const author = bareAuthorName(meta.author || '');
+    const body = source
         .split(/\r?\n/)
         .map((line) => line.trim())
-        .filter((line) => line && !META_LINE.test(line) && line !== title && line !== author)
+        .filter((line) => line && !META_LINE.test(line) && !sameCompact(line, title) && !sameCompact(line, author))
         .join('\n');
     const sentences = body
         .split(/[。！？；\n]+/)
         .map((sentence) => sentence.replace(/\s+/g, '').trim())
         .filter((sentence) => {
             if (sentence.length < 8) return false;
-            if (title && (sentence === title || sentence.includes(title))) return false;
-            if (author && sentence.includes(author)) return false;
+            if (sameCompact(sentence, title) || sameCompact(sentence, author)) return false;
             return true;
         });
 
@@ -142,16 +248,16 @@ function isMetaOrHeading(line: string, meta: ArticleMeta): boolean {
     const compact = line.replace(/\s+/g, '').trim();
     if (!compact) return true;
     if (META_LINE.test(compact)) return true;
-    if (meta.title && (compact === meta.title.replace(/\s+/g, '') || compact.includes(meta.title.replace(/\s+/g, '')))) return true;
-    if (meta.author && compact === meta.author.replace(/\s+/g, '')) return true;
+    if (sameCompact(compact, meta.title || '')) return true;
+    if (sameCompact(compact, meta.author || '') || sameCompact(compact, bareAuthorName(meta.author || ''))) return true;
     if (/^(前言|后记|序|引言|结语|摘要|概要)$/.test(compact)) return true;
-    if (compact.length <= 8 && !/[。！？]/.test(compact)) return true;
     return false;
 }
 
 function isProseSentence(sentence: string, meta: ArticleMeta): boolean {
     const compact = sentence.replace(/\s+/g, '').trim();
     if (compact.length < 15) return false;
+    if (isAuthorizationSentence(compact)) return false;
     return !isMetaOrHeading(compact, meta);
 }
 
@@ -194,7 +300,7 @@ function canUseInHighlight(sentence: string): boolean {
     return !OPENING_STORY.test(sentence.replace(/\s+/g, ''));
 }
 
-/** 3–5 consecutive sentences around a highlight, not the whole paragraph. */
+/** Up to 5 consecutive sentences around a highlight, not the whole article. */
 function pickHighlight(text: string, meta: ArticleMeta): string | null {
     const sentences = allProseSentences(text, meta);
     if (sentences.length === 0) return null;
@@ -216,7 +322,7 @@ function pickHighlight(text: string, meta: ArticleMeta): string | null {
         if (!canUseInHighlight(sentences[i])) break;
         picked.unshift(sentences[i]);
     }
-    if (picked.length < 3) return null;
+    if (picked.length === 0) return null;
     return joinSentences(picked.slice(0, 5));
 }
 
@@ -255,11 +361,16 @@ function writeOwnAbstract(text: string, meta: ArticleMeta): string {
 
 /** A short highlight from the article, or a brief written 摘要. */
 export function extractArticleAbstract(text: string, meta: ArticleMeta = {}): { abstract: string; foundParagraph: boolean } {
-    const excerpt = pickHighlight(text, meta);
+    const source = stripAuthorization(text);
+    const excerpt = pickHighlight(source, meta);
     if (excerpt) {
         return { abstract: excerpt, foundParagraph: true };
     }
-    return { abstract: writeOwnAbstract(text, meta), foundParagraph: false };
+    const lines = bodyParagraphs(source, meta);
+    if (lines.join('').replace(/\s+/g, '').length >= 8) {
+        return { abstract: joinSentences(lines.slice(0, 5)), foundParagraph: true };
+    }
+    return { abstract: writeOwnAbstract(source, meta), foundParagraph: false };
 }
 
 function escapeHtml(text: string): string {
@@ -277,33 +388,70 @@ export function formatArticleAbstractHtml(abstract: string): string {
     return `${BREAK_BOLD}<br>${INDENT}${text}`;
 }
 
+export const PUBLISH_SAMPLE_MISSING = '没有找到范本。请检查 Publish 文件夹并选择一个文档。';
+
+/** Text of the document chosen as the 发布 范本. */
+export async function readPickedArticleText(
+    msToken: string,
+    file: SharePointFileRef,
+    log?: Log,
+): Promise<PublishArticleText> {
+    const name = file.name || 'file';
+    log?.doLog(`processOperation: reading 范本 ${name}`);
+    const buffer = await downloadDriveItemContent(msToken, file);
+    const text = /\.docx$/i.test(name)
+        ? await extractDocxText(buffer)
+        : /\.pdf$/i.test(name)
+            ? await extractPdfText(buffer)
+            : '';
+    if (text.length < 8) {
+        throw new Error(`Could not extract article text from ${name}`);
+    }
+    return { source: name, text };
+}
+
 export async function readPublishArticleText(
     msToken: string,
     mainFolder: string,
     log?: Log,
 ): Promise<PublishArticleText> {
     const files = await listPublishFiles(msToken, mainFolder);
-    const signedPdf = pickSignedPdf(files);
-    if (!signedPdf) {
-        throw new Error('No *_signed.pdf in 4 Publish');
-    }
-
     const docx = pickDocx(files);
-    if (docx) {
-        log?.doLog(`processOperation: reading publish article text from ${docx.name} (${signedPdf.name} is present)`);
-        const text = await extractDocxText(await downloadDriveItemContent(msToken, docx));
-        if (text.length >= 20) {
-            return { source: docx.name, text };
-        }
-        log?.doLog(`processOperation: ${docx.name} had little text, falling back to ${signedPdf.name}`);
+    const pdf = pickPdf(files);
+    if (!docx && !pdf) {
+        throw new Error('No docx or pdf in 4 Publish');
     }
 
-    log?.doLog(`processOperation: reading publish article ${signedPdf.name}`);
-    const text = await extractPdfText(await downloadDriveItemContent(msToken, signedPdf));
-    if (text.length < 20) {
-        throw new Error(`Could not extract article text from ${signedPdf.name}`);
+    let docxText = '';
+    if (docx) {
+        log?.doLog(`processOperation: reading publish article text from ${docx.name}`);
+        try {
+            docxText = await extractDocxText(await downloadDriveItemContent(msToken, docx));
+        } catch (error) {
+            log?.doLog(`processOperation: could not read ${docx.name}: ${(error as Error)?.message || String(error)}`, true);
+        }
     }
-    return { source: signedPdf.name, text };
+    if (docxText.length >= 20) {
+        return { source: docx!.name, text: docxText };
+    }
+
+    let pdfText = '';
+    if (pdf) {
+        log?.doLog(`processOperation: reading publish article ${pdf.name}`);
+        try {
+            pdfText = await extractPdfText(await downloadDriveItemContent(msToken, pdf));
+        } catch (error) {
+            log?.doLog(`processOperation: could not read ${pdf.name}: ${(error as Error)?.message || String(error)}`, true);
+        }
+    }
+
+    const best = docxText.length >= pdfText.length
+        ? { source: docx?.name || '', text: docxText }
+        : { source: pdf?.name || '', text: pdfText };
+    if (best.text.length >= 8 && best.source) {
+        return { source: best.source, text: best.text };
+    }
+    throw new Error(`Could not extract article text from 4 Publish (${docx?.name || pdf?.name || 'no file'})`);
 }
 
 export async function readPublishArticleForSearch(

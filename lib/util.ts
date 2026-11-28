@@ -141,6 +141,49 @@ ${json}${
         return (task || {}) as ProjectTaskParams;
     }
 
+    async function addComment(taskId: string | number, description: string): Promise<any> {
+        const res = await doPostMultiPart('/iapi/comments', {
+            item_id: String(taskId),
+            app_id: '2',
+            description,
+        });
+        const payload = res?.data ?? res;
+        const code = Number(payload?.http_code);
+        if (code && code >= 400) {
+            throw new Error(payload?.msg || 'FreedCamp did not accept the comment');
+        }
+        return payload;
+    }
+
+    async function likeComment(commentId: string | number, liked: boolean, description?: string, taskId?: string | number): Promise<any> {
+        const res = await doPostMultiPart('/iapi/likes', {
+            comment_id: String(commentId),
+            f_liked: liked ? 1 : 0,
+            ...(description ? { description } : {}),
+        });
+        const payload = res?.data ?? res;
+        const code = Number(payload?.http_code);
+        if (code && code >= 400) {
+            throw new Error(payload?.msg || 'FreedCamp did not accept the like');
+        }
+        return payload;
+    }
+
+    async function getUnreadCommentTaskIds(): Promise<string[]> {
+        const res = await doGetAction('/iapi/notifications?limit=200&offset=0&f_react_app=1');
+        const payload = res?.data ?? res;
+        const list = payload?.notifications || payload?.data?.notifications || [];
+        if (!Array.isArray(list)) return [];
+        const ids = new Set<string>();
+        for (const note of list) {
+            if (String(note?.app_id) !== '2' || !note?.item_id) continue;
+            const actions = Array.isArray(note.actions) ? note.actions : [];
+            const isComment = actions.some((action: { action_type?: number }) => Number(action?.action_type) === 9);
+            if (isComment) ids.add(String(note.item_id));
+        }
+        return [...ids];
+    }
+
     return {
         doPostAttachment,
         createTask,
@@ -148,6 +191,9 @@ ${json}${
         getSessionCurrentData,
         getTasksForProjects,
         getTask,
+        addComment,
+        likeComment,
+        getUnreadCommentTaskIds,
     };
 }
 

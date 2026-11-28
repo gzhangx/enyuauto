@@ -206,6 +206,38 @@ async function doFreedcampAction(params: { [key: string]: string; }, log: mainOp
         result = await processor.getTask(params['taskId']);
         log.doLog(`Retrieved task ${params['taskId']}`);
         break;
+      case 'addComment':
+        if (!params['taskId'] || !params['description']) {
+          return {
+            statusCode: 400,
+            headers: headers,
+            body: JSON.stringify({
+              message: 'Missing required parameters',
+              error: 'taskId and description are required for addComment',
+            }),
+          };
+        }
+        result = await processor.addComment(params['taskId'], params['description']);
+        log.doLog(`Added comment on task ${params['taskId']}`);
+        break;
+      case 'likeComment':
+        if (!params['commentId']) {
+          return {
+            statusCode: 400,
+            headers: headers,
+            body: JSON.stringify({
+              message: 'Missing required parameters',
+              error: 'commentId is required for likeComment',
+            }),
+          };
+        }
+        result = await processor.likeComment(params['commentId'], params['liked'] === '1' || params['liked'] === 'true', params['description']);
+        log.doLog(`Set like on comment ${params['commentId']}`);
+        break;
+      case 'getUnreadCommentTaskIds':
+        result = { taskIds: await processor.getUnreadCommentTaskIds() };
+        log.doLog(`Unread comment tasks: ${result.taskIds.length}`);
+        break;
         
       case 'createTask':
         const projectId = params['projectId'];
@@ -300,7 +332,7 @@ async function doFreedcampAction(params: { [key: string]: string; }, log: mainOp
           headers: headers,
           body: JSON.stringify({
             message: 'Invalid subAction',
-            error: `Unknown subAction: ${subAction}. Valid actions: login, getSessionCurrentData, createTask, deleteTask, doPostAttachment, getTasksForProjects, getTask`,
+            error: `Unknown subAction: ${subAction}. Valid actions: login, getSessionCurrentData, createTask, deleteTask, doPostAttachment, getTasksForProjects, getTask, addComment, likeComment, getUnreadCommentTaskIds`,
           }),
         };
     }
@@ -328,7 +360,9 @@ const ENYU_SITE = 'https://enyu.acccn.org';
 
 async function doSearchEnyuSite(params: { [key: string]: string }, log: mainOps.DebugLog): Promise<LambdaResponse> {
   const query = (params['query'] || '').trim();
-  if (!query) {
+  const feed = (params['feed'] || '').trim();
+  const allowedFeed = feed === '/feed/' || feed === '/category/enyuart/feed/';
+  if (!query && !allowedFeed) {
     return {
       statusCode: 400,
       headers,
@@ -336,10 +370,12 @@ async function doSearchEnyuSite(params: { [key: string]: string }, log: mainOps.
     };
   }
   try {
-    const urls = [
-      `${ENYU_SITE}/search/${encodeURIComponent(query)}/feed/rss2/`,
-      `${ENYU_SITE}/?s=${encodeURIComponent(query)}&feed=rss2`,
-    ];
+    const urls = allowedFeed
+      ? [`${ENYU_SITE}${feed}`]
+      : [
+        `${ENYU_SITE}/search/${encodeURIComponent(query)}/feed/rss2/`,
+        `${ENYU_SITE}/?s=${encodeURIComponent(query)}&feed=rss2`,
+      ];
     let xml = '';
     let lastStatus = 0;
     for (const url of urls) {

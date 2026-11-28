@@ -34,6 +34,8 @@ export interface ProjectTaskParams {
     priority_title?: string; //'Medium'
     description_processed?: string;
     comments?: FreedCampComment[];
+    /** Set when FreedCamp notifications include an unread comment on this task. */
+    hasUnreadComment?: boolean;
 }
 
 export interface FreedCampComment {
@@ -45,6 +47,11 @@ export interface FreedCampComment {
     created_by_fullname?: string;
     user_full_name?: string;
     created_by_id?: string;
+    /** True when this comment is unread for the signed-in FreedCamp user. */
+    f_unread?: boolean;
+    likes_count?: number;
+    /** True when the signed-in FreedCamp user has liked this comment. */
+    f_liked?: boolean;
 }
 
 export interface CreateTaskResponse {
@@ -59,6 +66,9 @@ export interface FreedCampProcessor {
     getSessionCurrentData(): Promise<ICurrentSessionData>;
     getTasksForProjects(projectId: string, pageNumber: number): Promise<IProjectTasksResult>;
     getTask(taskId: string | number): Promise<ProjectTaskParams>;
+    addComment(taskId: string | number, description: string): Promise<any>;
+    likeComment(commentId: string | number, liked: boolean, description?: string, taskId?: string | number): Promise<any>;
+    getUnreadCommentTaskIds(): Promise<string[]>;
 }
 
 export interface IUserInfo {

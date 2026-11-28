@@ -1,4 +1,4 @@
-import { CATEGORY_ALIASES } from './newProjectForm';
+import { CATEGORY_ALIASES, isGalleryCategory } from './newProjectForm';
 
 const ENYU_SITE = 'https://enyu.acccn.org';
 const LAMBDA_URL = 'https://fk9u03bqm3.execute-api.us-east-1.amazonaws.com/default/enyu-auto-v2-EnyuAutoFunction-r0jJLctkXxHF';
@@ -69,8 +69,7 @@ function rssPath(query: string): string {
     return `/search/${encodeURIComponent(query)}/feed/rss2/`;
 }
 
-async function fetchRssXml(query: string): Promise<string> {
-    const path = rssPath(query);
+async function fetchSiteXml(path: string, searchQuery?: string): Promise<string> {
     const urls: string[] = [];
     if (isLocalDev()) {
         urls.push(`/enyu-search${path}`);
@@ -89,7 +88,11 @@ async function fetchRssXml(query: string): Promise<string> {
     const res = await fetch(LAMBDA_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'searchEnyuSite', query }),
+        body: JSON.stringify({
+            action: 'searchEnyuSite',
+            query: searchQuery || path,
+            feed: searchQuery ? '' : path,
+        }),
     });
     if (!res.ok) {
         throw new Error(`Site search failed (${res.status} ${res.statusText})`.trim());
@@ -99,6 +102,10 @@ async function fetchRssXml(query: string): Promise<string> {
         throw new Error(data.error || 'Site search returned no results feed');
     }
     return data.xml;
+}
+
+async function fetchRssXml(query: string): Promise<string> {
+    return fetchSiteXml(rssPath(query), query);
 }
 
 function parseRssItems(xml: string): Array<RelatedArticle & { draft: boolean }> {
@@ -140,11 +147,35 @@ function addUnique(
     }
 }
 
+const MIN_RELATED = 3;
+const GALLERY_FEED = '/category/enyuart/feed/';
+const RECENT_FEED = '/feed/';
+
+async function addFeed(
+    results: RelatedArticle[],
+    seen: Set<string>,
+    path: string,
+    exclude: string,
+    limit: number,
+    language: ArticleLanguage | undefined,
+    onlyGallery: boolean,
+): Promise<void> {
+    if (results.length >= limit) return;
+    try {
+        const items = parseRssItems(await fetchSiteXml(path)).filter((item) =>
+            !onlyGallery || /\/enyuart\//i.test(item.link));
+        addUnique(results, seen, items, exclude, limit, language);
+    } catch {
+        // A feed miss should not block the other sources.
+    }
+}
+
 export async function findRelatedEnyuArticles(
     query: string | string[],
     excludeSlug?: string,
     limit = 5,
     language?: ArticleLanguage,
+    category?: string,
 ): Promise<RelatedArticle[]> {
     const terms = [...new Set(
         (Array.isArray(query) ? query : query.split(/\s+/))
@@ -153,29 +184,50 @@ export async function findRelatedEnyuArticles(
             .map((term) => {
                 if (!language) return term;
                 const alias = CATEGORY_ALIASES.find((item) =>
-                    item.chinese === term || item.english.toLowerCase() === term.toLowerCase());
-                return alias ? (language === 'zh' ? alias.chinese : alias.english) : term;
-            }),
+                    item.chinese === term || (item.english && item.english.toLowerCase() === term.toLowerCase()));
+                if (!alias) return term;
+                const mapped = language === 'zh' ? alias.chinese : alias.english;
+                return mapped || term;
+            })
+            .filter(Boolean),
     )];
-    if (terms.length === 0) return [];
+    if (terms.length === 0 && !isGalleryCategory(category || '')) return [];
 
     const exclude = (excludeSlug || '').trim().toLowerCase();
     const seen = new Set<string>();
     const results: RelatedArticle[] = [];
+    const gallery = isGalleryCategory(category || '');
+    const target = Math.max(limit, MIN_RELATED);
+
+    if (gallery) {
+        await addFeed(results, seen, GALLERY_FEED, exclude, target, language, true);
+    }
 
     // Search each term separately so a long "title + author + category" query
     // does not miss articles that only match one of those.
     for (const term of terms) {
-        if (results.length >= limit) break;
+        if (results.length >= target) break;
         try {
             const xml = await fetchRssXml(term);
-            addUnique(results, seen, parseRssItems(xml), exclude, limit, language);
+            const items = gallery
+                ? parseRssItems(xml).filter((item) => /\/enyuart\//i.test(item.link))
+                : parseRssItems(xml);
+            addUnique(results, seen, items, exclude, target, language);
         } catch {
             // One failed search term should not block the rest.
         }
     }
 
-    return results.slice(0, limit);
+    if (results.length < MIN_RELATED) {
+        if (gallery) {
+            await addFeed(results, seen, RECENT_FEED, exclude, MIN_RELATED, language, true);
+        }
+        if (results.length < MIN_RELATED) {
+            await addFeed(results, seen, RECENT_FEED, exclude, MIN_RELATED, language, false);
+        }
+    }
+
+    return results.slice(0, target);
 }
 
 const BREAK_BOLD = '</b></strong></h1></h2></h3></h4></h5>';

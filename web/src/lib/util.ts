@@ -92,6 +92,34 @@ function getProcessor(loginToken: LoginResponse): FreedCampProcessor {
         return (task || {}) as ProjectTaskParams;
     }
 
+    async function addComment(taskId: string | number, description: string): Promise<any> {
+        return await freedcampApi({
+            subAction: 'addComment',
+            cookies: loginToken.Cookie,
+            taskId: String(taskId),
+            description,
+        });
+    }
+
+    async function likeComment(commentId: string | number, liked: boolean, description?: string, taskId?: string | number): Promise<any> {
+        return await freedcampApi({
+            subAction: 'likeComment',
+            cookies: loginToken.Cookie,
+            commentId: String(commentId),
+            taskId: taskId ? String(taskId) : undefined,
+            liked: liked ? '1' : '0',
+            description,
+        });
+    }
+
+    async function getUnreadCommentTaskIds(): Promise<string[]> {
+        const res = await freedcampApi<{ taskIds?: string[] }>({
+            subAction: 'getUnreadCommentTaskIds',
+            cookies: loginToken.Cookie,
+        });
+        return Array.isArray(res?.taskIds) ? res.taskIds.map(String) : [];
+    }
+
     return {
         doPostAttachment,
         createTask,
@@ -99,6 +127,9 @@ function getProcessor(loginToken: LoginResponse): FreedCampProcessor {
         getSessionCurrentData,
         getTasksForProjects,
         getTask,
+        addComment,
+        likeComment,
+        getUnreadCommentTaskIds,
     };
 }
 

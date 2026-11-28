@@ -88,7 +88,6 @@ export function AddProjectDialog({
     const [parseNote, setParseNote] = useState('');
     const [emailNote, setEmailNote] = useState('');
     const [slugNote, setSlugNote] = useState('');
-    const [selectedFolderPath, setSelectedFolderPath] = useState('');
     const [browser, setBrowser] = useState<{
         mode: 'folder' | 'file';
         path: string;
@@ -194,7 +193,6 @@ export function AddProjectDialog({
     const useCurrentFolder = async () => {
         if (!browser?.name || !msToken) return;
         const current = browser;
-        setSelectedFolderPath(current.path);
         setBrowser((prev) => prev ? { ...prev, loading: true, error: '' } : prev);
         try {
             const sharingUrl = current.id
@@ -209,12 +207,6 @@ export function AddProjectDialog({
             setParseNote(`Using the folder path; could not create a sharing link: ${(error as Error)?.message || String(error)}`);
             setBrowser(null);
         }
-    };
-
-    const useFile = (file: { name: string; webUrl: string }) => {
-        setForm(prev => ({ ...prev, link: file.webUrl }));
-        setSelectedFolderPath(browser?.path || selectedFolderPath);
-        setBrowser(null);
     };
 
     const onCategory = (category: string) => {
@@ -262,8 +254,8 @@ export function AddProjectDialog({
                             {browser.error && <div className="add-project-note">{browser.error}</div>}
                             {!browser.loading && !browser.error && (
                                 <ul className="add-project-folder-list">
-                                    {browser.folders.length === 0 && (browser.mode === 'folder' || browser.files.length === 0) && (
-                                        <li className="add-project-empty">{browser.mode === 'file' ? 'No files or folders here.' : 'No subfolders here.'}</li>
+                                    {browser.folders.length === 0 && browser.mode === 'folder' && (
+                                        <li className="add-project-empty">No subfolders here.</li>
                                     )}
                                     {browser.folders.map((folder) => (
                                         <li key={folder.webUrl}>
@@ -272,13 +264,6 @@ export function AddProjectDialog({
                                                 onClick={() => openFolder(`${browser.path.replace(/\/+$/, '')}/${folder.name}`, browser.mode)}
                                             >
                                                 {folder.name}/
-                                            </button>
-                                        </li>
-                                    ))}
-                                    {browser.mode === 'file' && browser.files.map((file) => (
-                                        <li key={file.webUrl}>
-                                            <button type="button" className="add-project-file" onClick={() => useFile(file)}>
-                                                {file.name}
                                             </button>
                                         </li>
                                     ))}
@@ -406,20 +391,6 @@ export function AddProjectDialog({
                     {categoryHasNoArticleTitle(form.category) && (
                         <div className="add-project-note add-project-span">This old category had no 文章名, so the title can stay empty.</div>
                     )}
-                    <label className="add-project-field add-project-span">
-                        文章链接
-                        <div className="add-project-email">
-                            <input value={form.link} onChange={(event) => setForm(prev => ({ ...prev, link: event.target.value }))} />
-                            <button
-                                type="button"
-                                disabled={!msToken || saving}
-                                onClick={() => openFolder(selectedFolderPath || SHAREPOINT_START_FOLDER, 'file')}
-                            >
-                                Browse
-                            </button>
-                        </div>
-                    </label>
-                    {browser?.mode === 'file' && renderBrowser()}
                 </section>
 
                 <section>

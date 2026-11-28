@@ -192,6 +192,11 @@ function commentBody(comment: FreedCampComment): string {
 	return (comment.description || comment.text || comment.comment || '').trim();
 }
 
+function commentIsLiked(comment?: FreedCampComment | null): boolean {
+	const value = comment?.f_liked as unknown;
+	return value === true || value === 1 || value === '1';
+}
+
 function commentAuthor(comment: FreedCampComment): string {
 	return comment.created_by_fullname || comment.user_full_name || 'Unknown';
 }
@@ -200,6 +205,21 @@ function asCommentList(value: unknown): FreedCampComment[] {
 	if (Array.isArray(value)) return value as FreedCampComment[];
 	if (value && typeof value === 'object') return Object.values(value as Record<string, FreedCampComment>);
 	return [];
+}
+
+function taskHasUnreadComment(task?: ProjectTaskParams | null): boolean {
+	if (!task) return false;
+	if (task.hasUnreadComment) return true;
+	return asCommentList(task.comments).some((comment) => comment.f_unread);
+}
+
+function commentHtml(text: string): string {
+	const escaped = text
+		.replace(/&/g, '&amp;')
+		.replace(/</g, '&lt;')
+		.replace(/>/g, '&gt;')
+		.replace(/\n/g, '<br />');
+	return `<p>${escaped}</p>`;
 }
 
 const TASK_STATUSES = [
@@ -276,14 +296,20 @@ const TaskDetailButton: React.FC<{
 	const [saving, setSaving] = useState(false);
 	const [saveMessage, setSaveMessage] = useState('');
 	const [saveError, setSaveError] = useState('');
+	const [commentDraft, setCommentDraft] = useState('');
+	const [postingComment, setPostingComment] = useState(false);
+	const [commentError, setCommentError] = useState('');
+	const [likingCommentId, setLikingCommentId] = useState('');
 	const dirtyRef = useRef(false);
 	const descRef = useRef<HTMLDivElement | null>(null);
 	const itemRef = useRef(item);
 	const opsRef = useRef(freeCampOpsWithCache);
 	const loginRef = useRef(freedCampLoginParams);
+	const onUpdatedRef = useRef(onTaskUpdated);
 	itemRef.current = item;
 	opsRef.current = freeCampOpsWithCache;
 	loginRef.current = freedCampLoginParams;
+	onUpdatedRef.current = onTaskUpdated;
 
 	const applyTaskToForm = (task: ProjectTaskParams) => {
 		setTitle(task.title || '');
@@ -330,6 +356,9 @@ const TaskDetailButton: React.FC<{
 				}
 				setDetail(merged);
 				if (!dirtyRef.current) applyTaskToForm(merged);
+				const wasUnread = taskHasUnreadComment(current) || comments.some((comment) => comment.f_unread);
+				itemRef.current.hasUnreadComment = false;
+				if (wasUnread) onUpdatedRef.current();
 				setCommentsStatus('ready');
 			} catch (error: unknown) {
 				if (cancelled) return;
@@ -437,6 +466,70 @@ const TaskDetailButton: React.FC<{
 		}
 	};
 
+	const postComment = async () => {
+		const text = commentDraft.trim();
+		if (!detail.id) {
+			setCommentError('This task has no FreedCamp id.');
+			return;
+		}
+		if (!text) return;
+		setPostingComment(true);
+		setCommentError('');
+		setSaveMessage('');
+		try {
+			const token = await opsRef.current.getFreedCampToken(loginRef.current, false);
+			const processor = opsRef.current.getFreedCampProcessor(token);
+			await processor.addComment(detail.id, commentHtml(text));
+			const full = await processor.getTask(detail.id);
+			const comments = asCommentList(full.comments);
+			const merged = { ...detail, ...full, comments, hasUnreadComment: false };
+			itemRef.current.hasUnreadComment = false;
+			itemRef.current.comments = comments;
+			setDetail(merged);
+			setCommentDraft('');
+			setCommentsStatus('ready');
+			setSaveMessage('Comment added on FreedCamp.');
+			onUpdatedRef.current();
+		} catch (error: unknown) {
+			setCommentError((error as Error)?.message || String(error));
+		} finally {
+			setPostingComment(false);
+		}
+	};
+
+	const toggleLike = async (comment: FreedCampComment) => {
+		if (!comment.id) return;
+		const nextLiked = !commentIsLiked(comment);
+		const previousText = comment.description || commentBody(comment);
+		setLikingCommentId(String(comment.id));
+		setCommentError('');
+		try {
+			const token = await opsRef.current.getFreedCampToken(loginRef.current, false);
+			const processor = opsRef.current.getFreedCampProcessor(token);
+			const result = await processor.likeComment(comment.id, nextLiked, previousText, detail.id);
+			const returned = (result as { comment?: FreedCampComment })?.comment;
+			const full = await processor.getTask(detail.id!);
+			let comments = asCommentList(full.comments);
+			if (returned) {
+				comments = comments.map((row) => String(row.id) === String(comment.id) ? { ...row, ...returned, f_liked: nextLiked } : row);
+			}
+			const saved = comments.find((row) => String(row.id) === String(comment.id));
+			if (!saved || (!commentIsLiked(saved) && !commentIsLiked(returned) && nextLiked)) {
+				throw new Error('FreedCamp did not save the like');
+			}
+			if (!(saved.description || saved.text || saved.comment || '').trim() && previousText.trim()) {
+				saved.description = previousText;
+			}
+			const merged = { ...detail, ...full, comments };
+			itemRef.current.comments = comments;
+			setDetail(merged);
+		} catch (error: unknown) {
+			setCommentError((error as Error)?.message || String(error));
+		} finally {
+			setLikingCommentId('');
+		}
+	};
+
 	const dueSoon = isPastDueOrSoon(dateInputToTs(dueDate) ? dateInputToTs(dueDate)! * 1000 : undefined, daysShowAlertAfterComplete);
 	const comments = detail.comments || item.comments || [];
 	const assigneeOptions = [...users].sort((a, b) => (a.full_name || '').localeCompare(b.full_name || ''));
@@ -539,6 +632,26 @@ const TaskDetailButton: React.FC<{
 								onInput={markDirty}
 							/>
 							<div className="fc-task-desc-label">Comments</div>
+							<div className="fc-task-comment-form">
+								<textarea
+									className="fc-task-input"
+									rows={3}
+									placeholder="Write a FreedCamp comment"
+									value={commentDraft}
+									onChange={(event) => setCommentDraft(event.target.value)}
+								/>
+								<div className="fc-task-comment-actions">
+									<button
+										type="button"
+										className="fc-task-save"
+										disabled={postingComment || !commentDraft.trim()}
+										onClick={postComment}
+									>
+										{postingComment ? 'Adding…' : 'Add comment'}
+									</button>
+									{commentError && <span className="fc-task-save-err">{commentError}</span>}
+								</div>
+							</div>
 							{commentsStatus === 'loading' && <div className="fc-task-comments-status">Loading comments…</div>}
 							{commentsStatus === 'error' && <div className="fc-task-comments-status">{commentsError || 'Could not load comments.'}</div>}
 							{commentsStatus === 'ready' && comments.length === 0 && (
@@ -550,7 +663,19 @@ const TaskDetailButton: React.FC<{
 										<div key={comment.id || index} className="fc-task-comment">
 											<div className="fc-task-comment-meta">
 												<strong>{commentAuthor(comment)}</strong>
-												<span>{formatTaskWhen(comment.created_ts)}</span>
+												<span className="fc-comment-tools">
+													<button
+														type="button"
+														className={commentIsLiked(comment) ? 'fc-like on' : 'fc-like'}
+														title={commentIsLiked(comment) ? 'Unlike' : 'Like'}
+														disabled={!comment.id || likingCommentId === String(comment.id)}
+														onClick={() => toggleLike(comment)}
+													>
+														♥ {Number(comment.likes_count || 0) > 0 ? comment.likes_count : ''}
+													</button>
+													<span>{formatTaskWhen(comment.created_ts)}</span>
+												</span>
+												{comment.f_unread && <span className="fc-unread-dot" title="Unread comment" />}
 											</div>
 											<div
 												className="fc-task-comment-body"
@@ -823,7 +948,8 @@ export function renderActionCell(
 		);
 	}
 	return (
-		<>
+		<span className="fc-action-cell">
+			{taskHasUnreadComment(freedCampItem) && <span className="fc-unread-dot" title="Unread FreedCamp comment" />}
 			{ !hasAssignedTo && !hasCompletedDate && (
 				<>
 					{openTask(<span className="fc-unassigned">Unassigned</span>)}
@@ -849,6 +975,6 @@ export function renderActionCell(
 			{action === '发布' && msToken && (
 				<PublishButton p={p} msToken={msToken} wpToken={wpToken} />
 			)}
-		</>
+		</span>
 	);
 }

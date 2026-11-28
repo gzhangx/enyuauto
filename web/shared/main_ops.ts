@@ -4,6 +4,7 @@ import type { ActionType } from './types';
 import type { ProjectTaskParams, FreedCampOps, FreedCampProcessor, ICurrentSessionData, IUserInfo, LoginResponse, IProjectTasksResult, FreedCampLoginParams } from './freedcampTypes';
 import { getCompleteDateColumnName, getTaskIdColumnName, type DueDateKeys, type IEditorInfo, type IGroupAndMainProjectLongToShortNameMapping, type IOnLeaveData, type IOperationWithLineNumber, type IOperationWithLineNumberAndParentTaskId, type IOpsConfig, type ISheetDataOps, type ISheetInfoCache, type ISyncFreeCampToSheetData, type OperationInfo, type OperationWithDueDates, type ProjectActionMappingConfig, type SyncUpdateItem, type Templates } from './opsTypes';
 import { copySharePointFile, findOrCreateExcelFile, joinSharePointPath, type SharePointFileRef } from '../src/lib/msGraphConfig';
+import { isGalleryCategory } from '../src/lib/newProjectForm';
 const mainSheetId = '1zSPJudO0DERn74xV2auIXeNbJxh1apO0tjzB4IrTeQk';
 
 // type DueDateKeys = `${ActionType} Due Date`;
@@ -757,6 +758,8 @@ export type ActionFilePlan = {
     destFolder?: string;
     /** When false, the picked file is not used as {article}. Use linkPlaceholder instead. */
     usePickedAsArticle?: boolean;
+    /** Picked file is the 范本 for {文章摘要} and {相关文章}, not a file to copy. */
+    articleSample?: boolean;
     linkPlaceholder?: string;
     fileExtensions?: string[];
 };
@@ -796,6 +799,14 @@ export function getActionFilePlan(
             usePickedAsArticle: false,
             linkPlaceholder: 'voice_file',
             fileExtensions: ['.mp3'],
+        };
+    }
+    if ((action as string) === '发布') {
+        return {
+            sourceFolders: [SHAREPOINT_ARTICLE_FOLDERS.publish],
+            usePickedAsArticle: false,
+            articleSample: true,
+            fileExtensions: ['.docx', '.pdf'],
         };
     }
     const mapping = opsConfig.groupAndMainProjectMapping.shortProjectNameToProjectId[action]?.mappingConfig;
@@ -1393,10 +1404,9 @@ export async function buildFilledTaskTemplate(input: BuildTaskTemplateInput): Pr
     const needsRelated = template1.includes('{相关文章}');
     const needsAbstract = template1.includes('{文章摘要}');
     if (needsRelated || needsAbstract) {
-        let searchTerms: string[] = [];
         const articleMeta = {
             title: infos.article,
-            author: infos.author,
+            author: (operation['作者'] || infos.author || '').trim(),
             category: infos.category,
         };
         const {
@@ -1404,37 +1414,53 @@ export async function buildFilledTaskTemplate(input: BuildTaskTemplateInput): Pr
             findRelatedEnyuArticles,
             formatRelatedArticlesHtml,
         } = await import('../src/lib/enyuRelatedArticles');
-        let relatedLanguage = detectArticleLanguage(infos.article, fileName);
+        let relatedLanguage = detectArticleLanguage(infos.article, infos.category, fileName);
         const {
             readPublishArticleText,
+            readPickedArticleText,
             extractArticleSearchTerms,
             extractArticleAbstract,
             formatArticleAbstractHtml,
+            PUBLISH_SAMPLE_MISSING,
         } = await import('../src/lib/readPublishArticle');
-        if (msToken && operation.mainFolder) {
+        const useSample = !!filePlan?.articleSample;
+        let searchTerms = useSample ? [] : extractArticleSearchTerms('', articleMeta);
+        let filledFromArticle = false;
+        const sampleFile = useSample ? pickedSource : undefined;
+        if (useSample && !(msToken && sampleFile?.itemId)) {
+            const notice = formatArticleAbstractHtml(PUBLISH_SAMPLE_MISSING);
+            if (needsAbstract) template1 = template1.replaceAll('{文章摘要}', notice);
+            if (needsRelated) template1 = template1.replaceAll('{相关文章}', notice);
+            filledFromArticle = true;
+        } else if (msToken && (useSample ? sampleFile : operation.mainFolder)) {
             try {
-                const article = await readPublishArticleText(msToken, operation.mainFolder, log);
-                relatedLanguage = detectArticleLanguage(article.text);
+                const article = useSample
+                    ? await readPickedArticleText(msToken, sampleFile!, log)
+                    : await readPublishArticleText(msToken, operation.mainFolder, log);
+                relatedLanguage = detectArticleLanguage(article.text, infos.article, infos.category, fileName);
                 searchTerms = extractArticleSearchTerms(article.text, articleMeta);
                 if (needsAbstract) {
                     const { abstract, foundParagraph } = extractArticleAbstract(article.text, articleMeta);
                     template1 = template1.replaceAll('{文章摘要}', formatArticleAbstractHtml(abstract));
-                    log.doLog(`buildFilledTaskTemplate: {文章摘要} ${foundParagraph ? 'picked' : 'written'} (${abstract.length} chars)`);
+                    log.doLog(`buildFilledTaskTemplate: {文章摘要} from ${article.source} ${foundParagraph ? 'picked' : 'written'} (${abstract.length} chars)`);
                 }
             } catch (error) {
                 const reason = (error as Error)?.message || String(error);
                 log.doLog(`buildFilledTaskTemplate: could not read publish 文章: ${reason}`, true);
-                if (needsAbstract) {
-                    template1 = template1.replaceAll('{文章摘要}', formatArticleAbstractHtml('没有找到授权的文章'));
-                }
+                const notice = formatArticleAbstractHtml(useSample
+                    ? `无法读取范本${sampleFile?.name ? `「${sampleFile.name}」` : ''}。请检查 Publish 文件夹里的文档。`
+                    : '没有找到授权的文章');
+                if (needsAbstract) template1 = template1.replaceAll('{文章摘要}', notice);
+                if (useSample && needsRelated) template1 = template1.replaceAll('{相关文章}', notice);
+                if (useSample) filledFromArticle = true;
             }
         } else if (needsAbstract) {
             template1 = template1.replaceAll('{文章摘要}', formatArticleAbstractHtml('没有找到授权的文章'));
         }
-        if (needsRelated) {
+        if (needsRelated && !filledFromArticle) {
             try {
                 const related = searchTerms.length
-                    ? await findRelatedEnyuArticles(searchTerms, infos.slug, 5, relatedLanguage)
+                    ? await findRelatedEnyuArticles(searchTerms, infos.slug, 5, relatedLanguage, articleMeta.category)
                     : [];
                 template1 = template1.replaceAll('{相关文章}', formatRelatedArticlesHtml(related));
             } catch (error) {
@@ -1442,6 +1468,12 @@ export async function buildFilledTaskTemplate(input: BuildTaskTemplateInput): Pr
                 template1 = template1.replaceAll('{相关文章}', '（未能查找相关文章）');
             }
         }
+    }
+    if ((action as string) === '发布' && isGalleryCategory(infos.category, fileName)) {
+        template1 = template1.replace(
+            /(?:<b>|<strong>)?\s*文章做好后[\s\S]{0,80}?Uncategorized[\s\S]{0,40}?内部三校[\s\S]{0,24}?谢谢\s*[！!]?\s*(?:<\/b>|<\/strong>)?/i,
+            '<b>文章做好后请直接发布</b>',
+        );
     }
     if (pickedSource?.webUrl && filePlan?.linkPlaceholder) {
         const voiceLink = `<a href="${pickedSource.webUrl}">${pickedSource.name}</a>`;
@@ -1543,7 +1575,9 @@ export async function processOperation(
             if (pickedSource?.webUrl && filePlan?.usePickedAsArticle !== false) {
                 copyLink = pickedSource.webUrl;
             }
-            const destFolder = filePlan?.destFolder || mappingConfig?.copyFileTo;
+            const destFolder = filePlan?.articleSample
+                ? undefined
+                : (filePlan?.destFolder || mappingConfig?.copyFileTo);
             if (destFolder && (pickedSource || sourceValue)) {
                 if (!msToken) {
                     throw new Error('MS Graph token is required to copy SharePoint files for action ' + action);

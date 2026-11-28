@@ -83,6 +83,16 @@ export function categoryHasNoArticleTitle(category: string): boolean {
     return raw === '佳作分享' || raw === '佳作欣赏' || raw.toLowerCase() === 'shared book passages';
 }
 
+/** 恩语艺廊，含旧名佳作分享 / 佳作欣赏。 */
+export function isGalleryCategory(...texts: string[]): boolean {
+    return texts.some((text) => {
+        const raw = (text || '').trim();
+        if (!raw) return false;
+        if (raw === '恩语艺廊' || raw === '佳作分享' || raw === '佳作欣赏') return true;
+        return raw.toLowerCase() === 'shared book passages' || raw.includes('恩语艺廊');
+    });
+}
+
 export function categoryLetter(category: string): string {
     const chinese = canonicalChinese(category);
     const found = CATEGORY_ALIASES.find(alias => alias.chinese === chinese);

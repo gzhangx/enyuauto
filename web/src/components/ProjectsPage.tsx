@@ -35,6 +35,7 @@ import { getTaskIdColumnName, type IOperationWithLineNumberAndParentTaskId } fro
 import { renderActionCell, renderSyncActionCell, type RenderActionCellDeps } from './projectsPageUtil/render_action_cell';
 import { fetchOneDriveChildren } from './MicrosoftOneDrivePage';
 import { listFoldersFiles, listSiblingFiles, type SiblingFileInfo } from '../lib/msGraphConfig';
+import { pickDefaultPublishSample } from '../lib/readPublishArticle';
 import { CATEGORY_ALIASES } from '../lib/newProjectForm';
 
 
@@ -117,6 +118,7 @@ const emptySourceFileHint = (action: ActionType, plan: ReturnType<typeof getActi
   if (action === '二校') return 'Create 校对 first, or put the first-proof file in folder 1';
   if (action === '校对') return 'Put the original manuscript in folder 0';
   if (action === '美编') return 'Create 二校 first, or put the second-proof file in folder 2';
+  if (action === '发布') return 'No doc or pdf in 4 Publish. Please check the Publish folder.';
   if (plan?.fileExtensions?.length) {
     return `No ${plan.fileExtensions.join(', ')} file in ${plan.sourceFolders?.join(' or ') || 'the folder'}.`;
   }
@@ -320,8 +322,10 @@ export const ProjectsPage = ({ onNavigateToFreedCamp }: { onNavigateToFreedCamp?
               ? raw.filter((file) => plan.fileExtensions!.some((ext) => file.name.toLowerCase().endsWith(ext.toLowerCase())))
               : raw;
             const destFile = destFolder ? listed.find((file) => file.folderName === destFolder) : undefined;
+            const sampleFile = plan.articleSample ? await pickDefaultPublishSample(msToken, listed) : undefined;
+            const selectedItemId = destFile?.itemId || sampleFile?.itemId || (plan.articleSample ? '' : listed[0]?.itemId);
             setPick(action, listed.length > 0
-              ? { status: 'ready', sourceColumn, destFolder, files: listed, selectedItemId: (destFile ?? listed[0]).itemId }
+              ? { status: 'ready', sourceColumn, destFolder, files: listed, selectedItemId }
               : { status: 'error', sourceColumn, destFolder, files: [], error: emptySourceFileHint(action, plan) });
           })
           .catch((error: unknown) => {
@@ -364,7 +368,7 @@ export const ProjectsPage = ({ onNavigateToFreedCamp }: { onNavigateToFreedCamp?
     const useAI = createTasksDialog.useAITemplate[action] !== false;
     const useEnglish = createTasksDialog.useEnglishTemplate[action] === true;
     const fileId = pick?.selectedItemId || '';
-    const previewKey = `${action}|${editor}|${fileId}|${useAI}|${useEnglish}`;
+    const previewKey = `${action}|${editor}|${fileId}|${useAI}|${useEnglish}|${msToken ? 'ms' : 'noms'}`;
     if (lastPreviewKeyRef.current === previewKey) return;
     lastPreviewKeyRef.current = previewKey;
     let cancelled = false;
@@ -458,6 +462,7 @@ export const ProjectsPage = ({ onNavigateToFreedCamp }: { onNavigateToFreedCamp?
           });
         }}
       >
+        {plan?.articleSample && !pick.selectedItemId && <option value="">请选择范本</option>}
         {pick.files.map((file) => (
           <option key={file.itemId} value={file.itemId}>
             {file.folderName ? `/${file.folderName}/${file.name}` : file.name}
@@ -488,6 +493,15 @@ export const ProjectsPage = ({ onNavigateToFreedCamp }: { onNavigateToFreedCamp?
               ? ` {${plan.linkPlaceholder}} will be left empty in the task description.`
               : ''}
           </span>
+        </div>
+      );
+    }
+    if (plan?.articleSample) {
+      return (
+        <div className="ctd-source">
+          <span className="ctd-source-label">选择范本（用于摘要和相关文章）</span>
+          {fileSelect}
+          {openLink}
         </div>
       );
     }
@@ -870,6 +884,16 @@ export const ProjectsPage = ({ onNavigateToFreedCamp }: { onNavigateToFreedCamp?
               setIsLoading(prev => ({ ...prev, freeCampLoading: `Loading FreeCamp tasks for ${action}...` }));
               const prjs = await pr.getTasksForProjects(actionInfo.project_id, 1);
               combined.freedCampTasksByAction[action] = prjs;            }
+          }
+          try {
+            const unreadIds = new Set(await pr.getUnreadCommentTaskIds());
+            for (const tasks of Object.values(combined.freedCampTasksByAction)) {
+              for (const task of tasks?.tasks || []) {
+                if (task.id && unreadIds.has(String(task.id))) task.hasUnreadComment = true;
+              }
+            }
+          } catch (error) {
+            doLog(`Unread FreedCamp comments were not loaded: ${(error as Error)?.message || String(error)}`);
           }
           setCombinedOpsAndData(combined);
           updateDoneParentIds(combined, res.operationList, logParam);
@@ -1776,6 +1800,7 @@ export const ProjectsPage = ({ onNavigateToFreedCamp }: { onNavigateToFreedCamp?
           max-height: 28vh;
         }
         .fc-task-comment {
+          position: relative;
           border: 1px solid #dde5ee;
           border-radius: 8px;
           padding: 8px 10px;
@@ -1789,6 +1814,27 @@ export const ProjectsPage = ({ onNavigateToFreedCamp }: { onNavigateToFreedCamp?
           color: #6b7785;
           margin-bottom: 4px;
         }
+        .fc-comment-tools {
+          display: inline-flex;
+          align-items: center;
+          gap: 8px;
+        }
+        .fc-like {
+          border: none;
+          background: transparent;
+          color: #8aa0b8;
+          cursor: pointer;
+          font-size: 14px;
+          line-height: 1;
+          padding: 0;
+        }
+        .fc-like.on {
+          color: #e53935;
+        }
+        .fc-like:disabled {
+          opacity: 0.5;
+          cursor: default;
+        }
         .fc-task-comment-body {
           font-size: 13px;
           line-height: 1.5;
@@ -1796,6 +1842,39 @@ export const ProjectsPage = ({ onNavigateToFreedCamp }: { onNavigateToFreedCamp?
         }
         .fc-task-comment-body * {
           text-align: left !important;
+        }
+        .fc-action-cell {
+          display: inline;
+        }
+        td:has(> .fc-action-cell) {
+          position: relative;
+        }
+        .fc-unread-dot {
+          position: absolute;
+          top: 3px;
+          right: 3px;
+          width: 8px;
+          height: 8px;
+          border-radius: 50%;
+          background: #e53935;
+          pointer-events: none;
+        }
+        .fc-task-comment-form {
+          margin: 0 1.25rem 1.15rem;
+          display: flex;
+          flex-direction: column;
+          gap: 8px;
+        }
+        .fc-task-comment-form textarea {
+          width: 100%;
+          min-height: 72px;
+          resize: vertical;
+          box-sizing: border-box;
+        }
+        .fc-task-comment-actions {
+          display: flex;
+          align-items: center;
+          gap: 8px;
         }
         .projects-table .line-col {
           width: 4.5rem;

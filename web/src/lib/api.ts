@@ -36,7 +36,7 @@ export async function createOrDelProject(line: number, action: 'main' | 'del' = 
 }
 
 type FreedcampParams = {
-    subAction: 'login' | 'getSessionCurrentData' | 'createTask' | 'deleteTask' | 'doPostAttachment' | 'getTasksForProjects' | 'getTask';
+    subAction: 'login' | 'getSessionCurrentData' | 'createTask' | 'deleteTask' | 'doPostAttachment' | 'getTasksForProjects' | 'getTask' | 'addComment' | 'likeComment' | 'getUnreadCommentTaskIds';
     pageNumber?: number;
         username?: string;
         password?: string;
@@ -48,11 +48,20 @@ type FreedcampParams = {
     dueDate?: number;
         parentId?: string;
     taskId?: string;
+    commentId?: string;
+    liked?: string;
     start_date?: string;
     due_date?: string;
     status?: string | number;
     status_id?: string | number;
 };
+
+function freedcampRequestUrl(subAction: FreedcampParams['subAction']): string {
+    if (import.meta.env.DEV && (subAction === 'addComment' || subAction === 'likeComment' || subAction === 'getUnreadCommentTaskIds')) {
+        return `${import.meta.env.BASE_URL}api/freedcamp`;
+    }
+    return enyuApiBaseUrl;
+}
 
 export async function freedcampApi<T = any>(request: FreedcampParams): Promise<T> {    
     const body = {
@@ -60,7 +69,7 @@ export async function freedcampApi<T = any>(request: FreedcampParams): Promise<T
        ...request,
     };
 
-    const response = await fetch(enyuApiBaseUrl, {
+    const response = await fetch(freedcampRequestUrl(request.subAction), {
         method: 'POST',
         headers: {
             'Content-Type': 'application/json',
