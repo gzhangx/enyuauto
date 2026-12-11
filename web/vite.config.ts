@@ -70,20 +70,21 @@ async function readFreedcampComment(cookie: string, commentId: string): Promise<
   return findFreedcampComment(payload, commentId)
 }
 
-function commentIsLiked(comment: FreedcampCommentPayload | null | undefined): boolean {
-  const value = comment?.f_liked as unknown
-  return value === true || value === 1 || value === '1'
+/** FreedCamp web app id used by `/iapi/likes/{appId}/{commentId}`. */
+const FREEDCAMP_COMMENT_LIKE_APP_ID = '602'
+
+function freedcampAjaxHeaders(cookie: string): Record<string, string> {
+  return {
+    Cookie: cookie,
+    Accept: 'application/json',
+    'X-Requested-With': 'XMLHttpRequest',
+  }
 }
 
-async function postFreedcampJson(cookie: string, path: string, json: object): Promise<{ http_code?: number; msg?: string; data?: unknown }> {
+async function postFreedcampEmpty(cookie: string, path: string): Promise<{ http_code?: number; msg?: string; data?: unknown }> {
   const res = await fetch(`https://freedcamp.com${path}`, {
     method: 'POST',
-    headers: {
-      Cookie: cookie,
-      'Content-Type': 'application/json',
-      'X-Requested-With': 'XMLHttpRequest',
-    },
-    body: JSON.stringify(json),
+    headers: freedcampAjaxHeaders(cookie),
   })
   const text = await res.text()
   try {
@@ -98,7 +99,7 @@ async function postFreedcampJson(cookie: string, path: string, json: object): Pr
 async function deleteFreedcamp(cookie: string, path: string): Promise<{ http_code?: number; msg?: string; data?: unknown }> {
   const res = await fetch(`https://freedcamp.com${path}`, {
     method: 'DELETE',
-    headers: { Cookie: cookie },
+    headers: freedcampAjaxHeaders(cookie),
   })
   const text = await res.text()
   try {
@@ -131,44 +132,26 @@ async function readTaskComment(cookie: string, taskId: string, commentId: string
 }
 
 async function likeFreedcampComment(cookie: string, commentId: string, taskId: string, liked: boolean): Promise<{ http_code?: number; msg?: string; comment?: FreedcampCommentPayload | null }> {
-  const flag = liked ? 1 : 0
-  const attempts: Array<{ label: string; run: () => Promise<{ http_code?: number; msg?: string; data?: unknown }> }> = liked
-    ? [
-        { label: 'POST /iapi/likes (task item_id + comment_id)', run: () => postFreedcamp(cookie, '/iapi/likes', { comment_id: commentId, item_id: taskId, app_id: '2' }) },
-        { label: 'POST /iapi/likes (comment_id only)', run: () => postFreedcamp(cookie, '/iapi/likes', { comment_id: commentId }) },
-        { label: 'POST /iapi/likes/{commentId}', run: () => postFreedcamp(cookie, `/iapi/likes/${commentId}`, {}) },
-        { label: 'POST /iapi/likes JSON (task item_id + comment_id)', run: () => postFreedcampJson(cookie, '/iapi/likes', { comment_id: commentId, item_id: taskId, app_id: '2', f_liked: flag }) },
-      ]
-    : [
-        { label: 'DELETE /iapi/likes/{commentId}', run: () => deleteFreedcamp(cookie, `/iapi/likes/${commentId}`) },
-        { label: 'DELETE /iapi/likes?comment_id', run: () => deleteFreedcamp(cookie, `/iapi/likes?comment_id=${encodeURIComponent(commentId)}`) },
-        { label: 'POST /iapi/likes (unlike)', run: () => postFreedcamp(cookie, '/iapi/likes', { comment_id: commentId, item_id: taskId, app_id: '2', f_liked: 0 }) },
-      ]
-  const before = await readTaskComment(cookie, taskId, commentId)
-  const beforeCount = Number(before?.likes_count || 0)
-  console.log('[likeComment] before:', { taskId, commentId, liked, f_liked: before?.f_liked, likes_count: before?.likes_count })
-  let lastMsg = 'FreedCamp did not save the like'
-  for (const attempt of attempts) {
-    const posted = await attempt.run()
-    console.log('[likeComment] attempt:', attempt.label, '=>', { http_code: posted.http_code, msg: posted.msg, data: posted.data })
-    const code = Number(posted.http_code)
-    if (code && code >= 400) {
-      const errDetail = posted.data && typeof posted.data === 'object' && 'errors' in posted.data
-        ? ` ${JSON.stringify((posted.data as { errors?: unknown }).errors)}`
-        : ''
-      lastMsg = `${posted.msg || 'Error'}${errDetail}`.trim()
-      continue
-    }
-    const comment = await readTaskComment(cookie, taskId, commentId)
-    console.log('[likeComment] after:', attempt.label, '=>', { f_liked: comment?.f_liked, likes_count: comment?.likes_count })
-    const count = Number(comment?.likes_count || 0)
-    const countMoved = liked ? count > beforeCount : count < beforeCount
-    if (comment && (commentIsLiked(comment) === liked || countMoved)) {
-      return { http_code: 200, comment: { ...comment, f_liked: liked } }
-    }
-    lastMsg = posted.msg && posted.msg !== 'OK' ? posted.msg : 'FreedCamp did not save the like'
+  const path = `/iapi/likes/${FREEDCAMP_COMMENT_LIKE_APP_ID}/${encodeURIComponent(commentId)}`
+  const posted = liked ? await postFreedcampEmpty(cookie, path) : await deleteFreedcamp(cookie, path)
+  const code = Number(posted.http_code)
+  if (code && code >= 400) {
+    return { http_code: code, msg: posted.msg || 'FreedCamp did not accept the like' }
   }
-  return { http_code: 502, msg: lastMsg }
+  const likes = posted.data && typeof posted.data === 'object' && 'likes' in posted.data
+    ? (posted.data as { likes?: unknown }).likes
+    : undefined
+  const fresh = await readTaskComment(cookie, taskId, commentId)
+  const likesCount = Array.isArray(likes) ? likes.length : Number(fresh?.likes_count || 0)
+  return {
+    http_code: 200,
+    comment: {
+      ...(fresh || {}),
+      id: commentId,
+      f_liked: liked,
+      likes_count: likesCount,
+    },
+  }
 }
 
 async function unreadCommentTaskIds(cookie: string): Promise<string[]> {

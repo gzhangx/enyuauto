@@ -155,18 +155,40 @@ ${json}${
         return payload;
     }
 
-    async function likeComment(commentId: string | number, liked: boolean, description?: string, taskId?: string | number): Promise<any> {
-        const res = await doPostMultiPart('/iapi/likes', {
-            comment_id: String(commentId),
-            f_liked: liked ? 1 : 0,
-            ...(description ? { description } : {}),
+    async function likeComment(commentId: string | number, liked: boolean, _description?: string, _taskId?: string | number): Promise<any> {
+        // FreedCamp web app: POST likes a comment, DELETE removes it.
+        // Path is /iapi/likes/{appId}/{commentId}; 602 is the comment-like app id.
+        const path = `/iapi/likes/602/${encodeURIComponent(String(commentId))}`;
+        const headers = {
+            Cookie: loginResponse.Cookie,
+            Accept: 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+        };
+        const res = await gs.util.doHttpRequest({
+            method: liked ? 'POST' : 'DELETE',
+            url: `https://freedcamp.com${path}`,
+            headers,
         });
-        const payload = res?.data ?? res;
-        const code = Number(payload?.http_code);
+        const body = (res?.data && typeof res.data === 'object' ? res.data : res) as {
+            http_code?: number;
+            msg?: string;
+            data?: { likes?: unknown };
+        };
+        const code = Number(body?.http_code);
         if (code && code >= 400) {
-            throw new Error(payload?.msg || 'FreedCamp did not accept the like');
+            throw new Error(body?.msg || 'FreedCamp did not accept the like');
         }
-        return payload;
+        const likes = body?.data?.likes;
+        return {
+            http_code: code || 200,
+            msg: body?.msg,
+            data: body?.data,
+            comment: {
+                id: String(commentId),
+                f_liked: liked,
+                ...(Array.isArray(likes) ? { likes_count: likes.length } : {}),
+            },
+        };
     }
 
     async function getUnreadCommentTaskIds(): Promise<string[]> {
