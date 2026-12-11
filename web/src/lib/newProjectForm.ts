@@ -189,6 +189,65 @@ export function parseFileInput(input: string): ParsedFileInput | null {
     return parseAuthorAndTitle(split.category, date, split.remainder);
 }
 
+export const PROJECT_SUBFOLDERS = [
+    '0. Original Materials',
+    '1 Text Editor & First Proofread',
+    '2 Second Proofread',
+    '3 Art Editor',
+    '4 Publish',
+    '5 Media',
+] as const;
+
+export const ORIGINAL_MATERIALS_SUBFOLDER = PROJECT_SUBFOLDERS[0];
+
+/** Local YYYY-MM-DD for today (avoids UTC date rollover in evening hours). */
+export function todayLocalIsoDate(now = new Date()): string {
+    const year = now.getFullYear();
+    const month = String(now.getMonth() + 1).padStart(2, '0');
+    const day = String(now.getDate()).padStart(2, '0');
+    return `${year}-${month}-${day}`;
+}
+
+/** Remove or convert characters forbidden in SharePoint folder names. */
+export function sanitizeSharePointFolderName(name: string): string {
+    return name
+        .replace(/\?/g, '？')
+        .replace(/:/g, '：')
+        .replace(/["*<>/\\|]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .replace(/^[.\s]+|[.\s]+$/g, '');
+}
+
+/** SharePoint folder name: `{文章类别} {YYYY-MM-DD} {作者} {文章名}`. */
+export function toSharePointProjectFolderName(date: string, category: string, author: string, title: string): string {
+    const match = date.trim().match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+    const categoryText = category.trim();
+    const authorText = author.trim();
+    const titleText = title.trim();
+    if (!match || !categoryText || !authorText) {
+        return '';
+    }
+    if (!titleText && !categoryHasNoArticleTitle(categoryText)) {
+        return '';
+    }
+    const paddedDate = `${match[1]}-${String(Number(match[2])).padStart(2, '0')}-${String(Number(match[3])).padStart(2, '0')}`;
+    const raw = titleText
+        ? `${categoryText} ${paddedDate} ${authorText} ${titleText}`
+        : `${categoryText} ${paddedDate} ${authorText}`;
+    return sanitizeSharePointFolderName(raw);
+}
+
+/** SharePoint parent path: `General/Enyu {YYYY}/{YYYY}-{MM}`. */
+export function toSharePointMonthParentPath(date: string): string {
+    const match = date.trim().match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+    if (!match) {
+        return '';
+    }
+    const year = match[1];
+    const month = String(Number(match[2])).padStart(2, '0');
+    return `General/Enyu ${year}/${year}-${month}`;
+}
+
 /** Sheet form: `{y}-{m}-{d} {文章类别} {作者} {文章名}`, with no leading zeros on month or day. */
 export function toSheetFileName(date: string, category: string, author: string, title: string): string {
     const match = date.trim().match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);

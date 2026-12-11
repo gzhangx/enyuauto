@@ -719,3 +719,286 @@ export async function copySharePointFile(
     return result;
   }
 }
+
+export type SharePointFolderRef = {
+  id: string;
+  name: string;
+  webUrl: string;
+};
+
+async function readGraphError(res: Response): Promise<string> {
+  const body = await res.json().catch(() => ({})) as { error?: { message?: string } };
+  return body.error?.message || res.statusText || `HTTP ${res.status}`;
+}
+
+/** Find an existing child folder by name, or create it if missing. */
+async function ensureSharePointChildFolder(
+  msToken: string,
+  driveRoot: string,
+  parentId: string | 'root',
+  folderName: string,
+): Promise<SharePointFolderRef> {
+  const name = folderName.trim();
+  if (!name) throw new Error('Folder name cannot be empty.');
+  const headers = { Authorization: `Bearer ${msToken}` };
+  const encoded = encodeURIComponent(name);
+  const getUrl = parentId === 'root'
+    ? `${driveRoot}/root:/${encoded}?$select=id,name,webUrl,folder`
+    : `${driveRoot}/items/${encodeURIComponent(parentId)}:/${encoded}?$select=id,name,webUrl,folder`;
+
+  const existing = await fetch(getUrl, { headers });
+  if (existing.ok) {
+    const data = await existing.json() as SharePointFolderRef & { folder?: unknown };
+    if (!data.folder) {
+      throw new Error(`A file named "${name}" already exists on SharePoint where a folder is needed.`);
+    }
+    return { id: data.id, name: data.name, webUrl: data.webUrl };
+  }
+  if (existing.status !== 404) {
+    throw new Error(`Could not check SharePoint folder "${name}": ${await readGraphError(existing)}`);
+  }
+
+  const createUrl = parentId === 'root'
+    ? `${driveRoot}/root/children`
+    : `${driveRoot}/items/${encodeURIComponent(parentId)}/children`;
+  const created = await fetch(createUrl, {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      name,
+      folder: {},
+      '@microsoft.graph.conflictBehavior': 'fail',
+    }),
+  });
+  if (created.ok) {
+    const data = await created.json() as SharePointFolderRef;
+    return { id: data.id, name: data.name, webUrl: data.webUrl };
+  }
+  if (created.status === 409) {
+    const retry = await fetch(getUrl, { headers });
+    if (retry.ok) {
+      const data = await retry.json() as SharePointFolderRef;
+      return { id: data.id, name: data.name, webUrl: data.webUrl };
+    }
+  }
+  throw new Error(`Could not create SharePoint folder "${name}": ${await readGraphError(created)}`);
+}
+
+/** Ensure every folder segment in a slash-delimited path (e.g. `General/Enyu 2026/2026-12`) exists. */
+export async function ensureSharePointFolderPath(
+  msToken: string,
+  folderPath: string,
+): Promise<SharePointFolderRef> {
+  const segments = folderPath.replace(/^\/+|\/+$/g, '').split('/').map((s) => s.trim()).filter(Boolean);
+  if (segments.length === 0) {
+    throw new Error('SharePoint folder path cannot be empty.');
+  }
+  const driveRoot = await resolveSiteGraphDriveRoot(msToken);
+  let current: SharePointFolderRef | null = null;
+  for (const segment of segments) {
+    current = await ensureSharePointChildFolder(msToken, driveRoot, current ? current.id : 'root', segment);
+  }
+  return current!;
+}
+
+const SIMPLE_UPLOAD_LIMIT_BYTES = 4 * 1024 * 1024;
+const UPLOAD_CHUNK_SIZE_BYTES = 10 * 320 * 1024; // 3.2 MiB (multiple of 320 KiB required by Graph)
+
+/** Upload a browser File into a SharePoint folder keeping its original filename. */
+export async function uploadFileToSharePointFolder(
+  msToken: string,
+  folderId: string,
+  file: File,
+): Promise<{ id: string; name: string; webUrl: string }> {
+  const driveRoot = await resolveSiteGraphDriveRoot(msToken);
+  const safeName = file.name.replace(/[/\\]+/g, '_').trim() || 'upload';
+  const encodedName = encodeURIComponent(safeName);
+
+  if (file.size <= SIMPLE_UPLOAD_LIMIT_BYTES) {
+    const res = await fetch(
+      `${driveRoot}/items/${encodeURIComponent(folderId)}:/${encodedName}:/content`,
+      {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${msToken}`,
+          'Content-Type': file.type || 'application/octet-stream',
+        },
+        body: await file.arrayBuffer(),
+      },
+    );
+    if (!res.ok) {
+      throw new Error(`Could not upload "${safeName}": ${await readGraphError(res)}`);
+    }
+    const data = await res.json() as { id: string; name: string; webUrl: string };
+    return { id: data.id, name: data.name, webUrl: data.webUrl };
+  }
+
+  const sessionRes = await fetch(
+    `${driveRoot}/items/${encodeURIComponent(folderId)}:/${encodedName}:/createUploadSession`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${msToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        item: {
+          '@microsoft.graph.conflictBehavior': 'replace',
+          name: safeName,
+        },
+      }),
+    },
+  );
+  if (!sessionRes.ok) {
+    throw new Error(`Could not start upload for "${safeName}": ${await readGraphError(sessionRes)}`);
+  }
+  const session = await sessionRes.json() as { uploadUrl?: string };
+  if (!session.uploadUrl) {
+    throw new Error(`SharePoint did not return an uploadUrl for "${safeName}".`);
+  }
+
+  let offset = 0;
+  let uploaded: { id?: string; name?: string; webUrl?: string } | null = null;
+  while (offset < file.size) {
+    const end = Math.min(offset + UPLOAD_CHUNK_SIZE_BYTES, file.size);
+    const chunk = await file.slice(offset, end).arrayBuffer();
+    const putRes = await fetch(session.uploadUrl, {
+      method: 'PUT',
+      headers: {
+        'Content-Length': String(chunk.byteLength),
+        'Content-Range': `bytes ${offset}-${end - 1}/${file.size}`,
+      },
+      body: chunk,
+    });
+    if (!putRes.ok && putRes.status !== 202) {
+      throw new Error(`Upload failed for "${safeName}": ${await readGraphError(putRes)}`);
+    }
+    if (putRes.status === 200 || putRes.status === 201) {
+      uploaded = await putRes.json() as { id?: string; name?: string; webUrl?: string };
+    }
+    offset = end;
+  }
+
+  return {
+    id: uploaded?.id || '',
+    name: uploaded?.name || safeName,
+    webUrl: uploaded?.webUrl || '',
+  };
+}
+
+export type CreateProjectFromScratchResult = {
+  folderId: string;
+  folderName: string;
+  fullPath: string;
+  webUrl: string;
+  sharingUrl: string;
+  uploadedFiles: string[];
+  sharingWarning?: string;
+};
+
+/**
+ * Create `<parentPath>/<folderName>` on SharePoint, create all project subfolders,
+ * upload the given files into `uploadSubfolder`, and return an organization sharing link.
+ */
+export async function createProjectFolderFromScratch(
+  msToken: string,
+  options: {
+    parentPath: string;
+    folderName: string;
+    subfolders: readonly string[];
+    uploadSubfolder: string;
+    files: File[];
+    onProgress?: (message: string) => void;
+  },
+): Promise<CreateProjectFromScratchResult> {
+  const { parentPath, folderName, subfolders, uploadSubfolder, files, onProgress } = options;
+  const driveRoot = await resolveSiteGraphDriveRoot(msToken);
+
+  onProgress?.(`Checking SharePoint folder ${parentPath}…`);
+  const parentFolder = await ensureSharePointFolderPath(msToken, parentPath);
+
+  onProgress?.(`Creating project folder “${folderName}”…`);
+  const projectFolder = await ensureSharePointChildFolder(msToken, driveRoot, parentFolder.id, folderName);
+
+  onProgress?.(`Creating ${subfolders.length} subfolders…`);
+  const createdSubfolders = await Promise.all(
+    subfolders.map((sub) => ensureSharePointChildFolder(msToken, driveRoot, projectFolder.id, sub)),
+  );
+  const uploadTarget = createdSubfolders.find((item) => item.name === uploadSubfolder)
+    || await ensureSharePointChildFolder(msToken, driveRoot, projectFolder.id, uploadSubfolder);
+
+  const uploadedFiles: string[] = [];
+  for (let i = 0; i < files.length; i++) {
+    const file = files[i];
+    onProgress?.(`Uploading ${file.name} (${i + 1}/${files.length})…`);
+    const saved = await uploadFileToSharePointFolder(msToken, uploadTarget.id, file);
+    uploadedFiles.push(saved.name);
+  }
+
+  onProgress?.('Creating SharePoint sharing link…');
+  let sharingUrl = projectFolder.webUrl;
+  let sharingWarning: string | undefined;
+  try {
+    sharingUrl = await createSharePointFolderSharingUrl(msToken, projectFolder.id);
+  } catch (error) {
+    sharingWarning = (error as Error)?.message || String(error);
+  }
+
+  return {
+    folderId: projectFolder.id,
+    folderName: projectFolder.name,
+    fullPath: `${parentPath.replace(/\/+$/, '')}/${projectFolder.name}`,
+    webUrl: projectFolder.webUrl,
+    sharingUrl,
+    uploadedFiles,
+    sharingWarning,
+  };
+}
+
+/**
+ * Move a project's SharePoint folder to the SharePoint Recycle Bin.
+ * Refuses to delete top-level year/month folders (requires a project folder inside them).
+ */
+export async function deleteSharePointProjectFolder(
+  msToken: string,
+  folderUrl: string,
+): Promise<{ path: string }> {
+  const driveRoot = await resolveSiteGraphDriveRoot(msToken);
+  const resolved = await resolveSharePointPath(folderUrl, msToken);
+  const cleanPath = resolved.path.replace(/^\/+|\/+$/g, '');
+  const segments = cleanPath.split('/').filter(Boolean);
+  const last = segments[segments.length - 1] || '';
+  const isProtectedParent = segments.length < 3
+    || /^general$/i.test(last)
+    || /^enyu\s*\d{4}$/i.test(last)
+    || /^\d{4}-\d{1,2}$/.test(last);
+  if (isProtectedParent) {
+    throw new Error(`Refused to delete protected SharePoint folder: ${cleanPath || '(root)'}`);
+  }
+
+  const encodedPath = segments.map(encodeURIComponent).join('/');
+  const itemBase = resolved.driveId
+    ? `https://graph.microsoft.com/v1.0/drives/${encodeURIComponent(resolved.driveId)}`
+    : (resolved.driveRootUrl || driveRoot);
+  const getRes = await fetch(`${itemBase}/root:/${encodedPath}?$select=id,name,folder`, {
+    headers: { Authorization: `Bearer ${msToken}` },
+  });
+  if (getRes.status === 404) {
+    return { path: cleanPath };
+  }
+  if (!getRes.ok) {
+    throw new Error(`Could not locate SharePoint folder "${cleanPath}": ${await readGraphError(getRes)}`);
+  }
+  const item = await getRes.json() as { id?: string; folder?: unknown };
+  if (!item.id || !item.folder) {
+    throw new Error(`SharePoint item at "${cleanPath}" is not a folder.`);
+  }
+  const delRes = await fetch(`${itemBase}/items/${encodeURIComponent(item.id)}`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${msToken}` },
+  });
+  if (!delRes.ok && delRes.status !== 204) {
+    throw new Error(`Could not delete SharePoint folder "${cleanPath}": ${await readGraphError(delRes)}`);
+  }
+  return { path: cleanPath };
+}

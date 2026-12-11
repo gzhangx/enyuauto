@@ -16,6 +16,8 @@ import {
   updateDoneColumn,
   appendMainSheetRow,
   updateMainSheetColumns,
+  deleteMainSheetRow,
+  projectHasAnyTask,
   projectCommentHeader,
   projectCommentText,
   loadMainSheetHeaders,
@@ -29,14 +31,15 @@ import {
 import type { ActionType } from '../../shared/types';
 import { ErrorDialog } from './ErrorDialog';
 import { AddProjectDialog, type NewProjectValues } from './AddProjectDialog';
+import { CreateProjectFromScratchDialog, type CreateProjectFromScratchInput } from './CreateProjectFromScratchDialog';
 import { freedCampOps } from '../lib/util';
 import type { FreedCampLoginParams, LoginResponse } from '../../shared/freedcampTypes';
 import { getTaskIdColumnName, type IOperationWithLineNumberAndParentTaskId } from '../../shared/opsTypes';
 import { renderActionCell, renderSyncActionCell, type RenderActionCellDeps } from './projectsPageUtil/render_action_cell';
 import { fetchOneDriveChildren } from './MicrosoftOneDrivePage';
-import { listFoldersFiles, listSiblingFiles, type SiblingFileInfo } from '../lib/msGraphConfig';
+import { createProjectFolderFromScratch, deleteSharePointProjectFolder, listFoldersFiles, listSiblingFiles, type SiblingFileInfo } from '../lib/msGraphConfig';
 import { pickDefaultPublishSample } from '../lib/readPublishArticle';
-import { CATEGORY_ALIASES } from '../lib/newProjectForm';
+import { CATEGORY_ALIASES, ORIGINAL_MATERIALS_SUBFOLDER, PROJECT_SUBFOLDERS } from '../lib/newProjectForm';
 
 
 type LogMessage = {
@@ -266,8 +269,13 @@ export const ProjectsPage = ({ onNavigateToFreedCamp }: { onNavigateToFreedCamp?
   const [doneColumnSavingLine, setDoneColumnSavingLine] = useState<number | null>(null);
   const [ownerInfoDialog, setOwnerInfoDialog] = useState<{ title: string; entries: OwnerInfoEntry[] } | null>(null);
   const [showAddProject, setShowAddProject] = useState(false);
+  const [showCreateFromScratch, setShowCreateFromScratch] = useState(false);
+  const [scratchProgress, setScratchProgress] = useState('');
   const [editingProject, setEditingProject] = useState<IOperationWithLineNumberAndParentTaskId | null>(null);
   const [addingProject, setAddingProject] = useState(false);
+  const [deleteProjectTarget, setDeleteProjectTarget] = useState<IOperationWithLineNumberAndParentTaskId | null>(null);
+  const [deleteSharePointToo, setDeleteSharePointToo] = useState(false);
+  const [deletingProject, setDeletingProject] = useState(false);
   const [createConfirm, setCreateConfirm] = useState<{ action: ActionType; taskTitle: string; assignee: string } | null>(null);
 
   const originalFreedCampOps = getFreeCampAndUpdateOperations(freedCampOps);
@@ -1145,6 +1153,80 @@ export const ProjectsPage = ({ onNavigateToFreedCamp }: { onNavigateToFreedCamp?
     }
   };
 
+  const handleCreateProjectFromScratch = async (input: CreateProjectFromScratchInput) => {
+    const ops = sheetOpsRef.current;
+    if (!ops || !opsConfig) {
+      setErrorDialog({ show: true, message: 'Sheet is not loaded yet.' });
+      return;
+    }
+    const { values, parentPath, folderName, files } = input;
+    const duplicate = fullProjectList.some(row => (row.文件 || '').trim() === values.文件);
+    if (duplicate) {
+      setErrorDialog({ show: true, message: `A row already uses 文件:\n${values.文件}` });
+      return;
+    }
+    setAddingProject(true);
+    setScratchProgress('Checking Microsoft sign-in…');
+    try {
+      const activeMsToken = (await ensureMsToken()) || msToken;
+      if (!activeMsToken) {
+        throw new Error('Sign in with Microsoft first to create SharePoint folders and upload files.');
+      }
+      const headers = await liveMainHeaders();
+      requireCommentColumn(values, headers);
+
+      const spResult = await createProjectFolderFromScratch(activeMsToken, {
+        parentPath,
+        folderName,
+        subfolders: PROJECT_SUBFOLDERS,
+        uploadSubfolder: ORIGINAL_MATERIALS_SUBFOLDER,
+        files,
+        onProgress: (step) => {
+          setScratchProgress(step);
+          doLog(`NewProjectFromScratch: ${step}`);
+        },
+      });
+      if (spResult.sharingWarning) {
+        doLog(`NewProjectFromScratch: sharing link warning (${spResult.sharingWarning}); using folder webUrl.`);
+      }
+
+      setScratchProgress('Saving project row to Excel…');
+      const valuesWithFolder: NewProjectValues = {
+        ...values,
+        mainFolder: spResult.sharingUrl || spResult.webUrl,
+      };
+      const savedValues = sheetValuesFromForm(valuesWithFolder, headers);
+      const lineNumber = await appendMainSheetRow(ops, headers, fullProjectList, savedValues, { doLog });
+      const newRow = { isFinished: false, noNeedToCreate: false, publishCompleted: false, itemPositionOnSheet: lineNumber } as IOperationWithLineNumberAndParentTaskId;
+      for (const header of headers) {
+        (newRow as unknown as Record<string, string>)[header] = savedValues[header] ?? '';
+      }
+      newRow.comment = savedValues.comment || '';
+      newRow.备注 = savedValues.comment || '';
+      if (combinedOpsAndData) {
+        updateDoneParentIds(combinedOpsAndData, [newRow], { doLog });
+      }
+      setFullProjectList(prev => {
+        const rest = prev.filter(row => row.itemPositionOnSheet !== lineNumber);
+        return [...rest, newRow].sort((a, b) => a.itemPositionOnSheet - b.itemPositionOnSheet);
+      });
+      setShowCreateFromScratch(false);
+      const uploadedNote = spResult.uploadedFiles.length > 0
+        ? `\nUploaded ${spResult.uploadedFiles.length} file(s) to ${ORIGINAL_MATERIALS_SUBFOLDER}.`
+        : '';
+      setSuccessDialog({
+        show: true,
+        message: `${values.文件} created successfully!\nSharePoint: ${spResult.fullPath}${uploadedNote}`,
+      });
+    } catch (error: unknown) {
+      const err = error as { message?: string };
+      setErrorDialog({ show: true, message: `Failed to create project from scratch:\n${err.message || String(error)}` });
+    } finally {
+      setAddingProject(false);
+      setScratchProgress('');
+    }
+  };
+
   const handleEditProject = async (values: NewProjectValues) => {
     const ops = sheetOpsRef.current;
     const row = editingProject;
@@ -1187,6 +1269,85 @@ export const ProjectsPage = ({ onNavigateToFreedCamp }: { onNavigateToFreedCamp?
       setErrorDialog({ show: true, message: `Failed to update project:\n${err.message || String(error)}` });
     } finally {
       setAddingProject(false);
+    }
+  };
+
+  const canDeleteProject = (p: IOperationWithLineNumberAndParentTaskId): boolean => {
+    const actions = opsConfig?.groupAndMainProjectMapping.actions ?? [];
+    if (actions.length === 0) return false;
+    return !projectHasAnyTask(p, actions);
+  };
+
+  const handleDeleteProject = async () => {
+    const ops = sheetOpsRef.current;
+    const target = deleteProjectTarget;
+    if (!ops || !opsConfig || !target) return;
+    if (!canDeleteProject(target)) {
+      setDeleteProjectTarget(null);
+      setErrorDialog({ show: true, message: 'This project has already entered a task and cannot be deleted.' });
+      return;
+    }
+    setDeletingProject(true);
+    try {
+      const headers = await liveMainHeaders();
+      const { shiftedUp } = await deleteMainSheetRow(ops, headers, target, { doLog });
+
+      let spDeletedPath = '';
+      let spDeleteWarning = '';
+      if (deleteSharePointToo && target.mainFolder?.trim()) {
+        try {
+          const activeMsToken = (await ensureMsToken()) || msToken;
+          if (!activeMsToken) {
+            throw new Error('Microsoft sign-in is required to delete the SharePoint folder.');
+          }
+          const spRes = await deleteSharePointProjectFolder(activeMsToken, target.mainFolder.trim());
+          spDeletedPath = spRes.path;
+        } catch (spErr: unknown) {
+          const err = spErr as { message?: string };
+          spDeleteWarning = err.message || String(spErr);
+          doLog(`handleDeleteProject: SharePoint folder delete warning: ${spDeleteWarning}`, true);
+        }
+      }
+
+      const deletedPos = target.itemPositionOnSheet;
+      const removeAndShift = <T extends { itemPositionOnSheet: number }>(rows: T[]): T[] =>
+        rows
+          .filter(row => row.itemPositionOnSheet !== deletedPos)
+          .map(row => (shiftedUp && row.itemPositionOnSheet > deletedPos
+            ? { ...row, itemPositionOnSheet: row.itemPositionOnSheet - 1 }
+            : row));
+
+      setFullProjectList(prev => removeAndShift(prev));
+      const updatedOpList = removeAndShift(opsConfig.operationList);
+      setOpsConfig({ ...opsConfig, headers, operationList: updatedOpList });
+      if (combinedOpsAndData) {
+        setCombinedOpsAndData({
+          ...combinedOpsAndData,
+          opsConfig: { ...combinedOpsAndData.opsConfig, headers, operationList: updatedOpList },
+        });
+      }
+
+      setDeleteProjectTarget(null);
+      setDeleteSharePointToo(false);
+
+      const label = target.文件 || `Line ${deletedPos + 1}`;
+      if (spDeleteWarning) {
+        setErrorDialog({
+          show: true,
+          message: `Deleted "${label}" from Excel, but failed to delete the SharePoint folder:\n${spDeleteWarning}`,
+        });
+      } else {
+        const spNote = spDeletedPath ? `\nSharePoint folder moved to Recycle Bin:\n${spDeletedPath}` : '';
+        setSuccessDialog({
+          show: true,
+          message: `Deleted "${label}" from Excel.${spNote}`,
+        });
+      }
+    } catch (error: unknown) {
+      const err = error as { message?: string };
+      setErrorDialog({ show: true, message: `Failed to delete project:\n${err.message || String(error)}` });
+    } finally {
+      setDeletingProject(false);
     }
   };
 
@@ -1471,6 +1632,89 @@ export const ProjectsPage = ({ onNavigateToFreedCamp }: { onNavigateToFreedCamp?
                 }}
               >
                 Create Task
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {deleteProjectTarget && (
+        <div
+          style={{
+            position: 'fixed',
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            backgroundColor: 'rgba(0, 0, 0, 0.55)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 2300,
+          }}
+          onClick={() => { if (!deletingProject) setDeleteProjectTarget(null); }}
+        >
+          <div className="ctd-confirm" style={{ maxWidth: '480px', width: '92%' }} onClick={(e) => e.stopPropagation()}>
+            <h3 style={{ margin: '0 0 10px', color: '#b42318', fontSize: '1.08rem' }}>Delete Project</h3>
+            <p style={{ margin: '0 0 10px' }}>
+              Are you sure you want to delete Line <strong>{deleteProjectTarget.itemPositionOnSheet + 1}</strong>{' '}
+              <strong>{deleteProjectTarget.文件 || '(untitled)'}</strong> from Excel?
+            </p>
+            <p style={{ margin: '0 0 12px', fontSize: '0.86rem', color: '#5b6b7c' }}>
+              This project has not entered any task yet. Deleting will remove its row from <code>enyustatus.xlsx</code>.
+            </p>
+            {deleteProjectTarget.mainFolder?.trim() && (msToken || msAccount) && (
+              <label
+                style={{
+                  display: 'flex',
+                  alignItems: 'flex-start',
+                  gap: '8px',
+                  margin: '0 0 14px',
+                  padding: '8px 10px',
+                  background: '#fef3f2',
+                  border: '1px solid #fecdca',
+                  borderRadius: '6px',
+                  fontSize: '0.86rem',
+                  cursor: deletingProject ? 'not-allowed' : 'pointer',
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={deleteSharePointToo}
+                  disabled={deletingProject}
+                  onChange={(e) => setDeleteSharePointToo(e.target.checked)}
+                  style={{ marginTop: '2px' }}
+                />
+                <span>
+                  Also move the SharePoint folder to SharePoint Recycle Bin
+                </span>
+              </label>
+            )}
+            <div className="ctd-footer">
+              <button
+                type="button"
+                className="ctd-cancel"
+                disabled={deletingProject}
+                onClick={() => setDeleteProjectTarget(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deletingProject}
+                onClick={() => void handleDeleteProject()}
+                style={{
+                  backgroundColor: '#d92d20',
+                  color: '#fff',
+                  border: 'none',
+                  borderRadius: '6px',
+                  padding: '8px 14px',
+                  fontWeight: 600,
+                  cursor: deletingProject ? 'not-allowed' : 'pointer',
+                  opacity: deletingProject ? 0.7 : 1,
+                }}
+              >
+                {deletingProject ? 'Deleting…' : 'Delete Project'}
               </button>
             </div>
           </div>
@@ -1908,6 +2152,23 @@ export const ProjectsPage = ({ onNavigateToFreedCamp }: { onNavigateToFreedCamp?
         .projects-table .line-edit-btn:hover {
           color: #1a56a0;
         }
+        .projects-table .line-delete-btn {
+          display: block;
+          margin-top: 5px;
+          padding: 2px 6px;
+          font-size: 0.74rem;
+          line-height: 1.2;
+          color: #b42318;
+          background: #fef3f2;
+          border: 1px solid #fecdca;
+          border-radius: 4px;
+          cursor: pointer;
+        }
+        .projects-table .line-delete-btn:hover {
+          background: #fee4e2;
+          border-color: #fda29b;
+          color: #912018;
+        }
         .projects-table a.file-preview {
           display: block;
           margin-top: 4px;
@@ -2308,6 +2569,22 @@ export const ProjectsPage = ({ onNavigateToFreedCamp }: { onNavigateToFreedCamp?
         />
       )}
 
+      {showCreateFromScratch && (
+        <CreateProjectFromScratchDialog
+          categories={opsConfig?.categories ?? combinedOpsAndData?.opsConfig.categories ?? []}
+          titles={opsConfig?.titles ?? combinedOpsAndData?.opsConfig.titles ?? []}
+          projects={fullProjectList}
+          saving={addingProject}
+          progressText={scratchProgress}
+          msToken={msToken || undefined}
+          onClose={() => {
+            if (addingProject) return;
+            setShowCreateFromScratch(false);
+          }}
+          onCreate={handleCreateProjectFromScratch}
+        />
+      )}
+
       <div className="projects-heading">
         <h1>Enyu Project Management</h1>
         <div className="projects-search-row">
@@ -2324,7 +2601,8 @@ export const ProjectsPage = ({ onNavigateToFreedCamp }: { onNavigateToFreedCamp?
           )}
         </div>
         <div className="projects-toolbar">
-        <button className="btn btn-create" onClick={() => { setEditingProject(null); setShowAddProject(true); }} disabled={addingProject || !opsConfig}>Add New Project</button>
+        <button className="btn btn-create" style={{ display: 'none' }} onClick={() => { setEditingProject(null); setShowAddProject(true); }} disabled={addingProject || !opsConfig}>Add New Project</button>
+        <button className="btn btn-create" onClick={() => { setEditingProject(null); setShowAddProject(false); setShowCreateFromScratch(true); }} disabled={addingProject || !opsConfig || !msToken}>Add a New Project</button>
         <button className="btn btn-create" onClick={() => fetchData(freedCampCredentials,false)}>Reload</button>
         <button className="btn btn-create" onClick={() => fetchData(freedCampCredentials, true)}>Reload All</button>
         {hasAnySyncable && (
@@ -2428,6 +2706,19 @@ export const ProjectsPage = ({ onNavigateToFreedCamp }: { onNavigateToFreedCamp?
                   >
                     {p.itemPositionOnSheet + 1}
                   </button>
+                  {canDeleteProject(p) && (
+                    <button
+                      type="button"
+                      className="line-delete-btn"
+                      title="Delete this project (no tasks started yet)"
+                      onClick={() => {
+                        setDeleteSharePointToo(false);
+                        setDeleteProjectTarget(p);
+                      }}
+                    >
+                      Delete
+                    </button>
+                  )}
                   { renderSyncActionCell(p, freedCampCredentials, actionCellDeps) }
                 </td>
                 <td className="file-col">

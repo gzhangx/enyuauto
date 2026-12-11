@@ -14,6 +14,8 @@ export interface ISheetDataOps {
      * @param col  0-indexed column number.
      */
     autoUpdateValues(sheetName: string, values: string[][], position: { row: number; col: number }): Promise<void>;
+    /** Delete one data row (1-indexed: 1 = first data row, physical row 2) and shift remaining rows up. */
+    deleteRow?(sheetName: string, row: number): Promise<void>;
 }
 export type DueDateKeys = `${ActionType} Due Date`;
 export type CompleteDateKeys = `${ActionType} Complete Date`;

@@ -184,6 +184,19 @@ export function createMsExcelDataOps(msToken: string): ISheetDataOps {
                 throw new Error((body as any)?.error?.message || res.statusText);
             }
         },
+        async deleteRow(sheetName: string, row: number) {
+            const baseUrl = await getBaseUrl();
+            // row is 1-indexed data row (header=0, first data row=1 -> physical row 2)
+            const physicalRow = row + 1;
+            const res = await fetch(
+                `${baseUrl}/workbook/worksheets('${encodeURIComponent(sheetName)}')/range(address='${physicalRow}:${physicalRow}')/delete`,
+                { method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ shift: 'Up' }) }
+            );
+            if (!res.ok) {
+                const body = await res.json().catch(() => ({}));
+                throw new Error((body as any)?.error?.message || res.statusText);
+            }
+        },
     };
 }
 
@@ -1732,6 +1745,60 @@ export async function deleteItemActionTask( ops: ISheetDataOps,
     }
 }
 
+
+export function projectHasAnyTask(
+    item: IOperationWithLineNumberAndParentTaskId,
+    actions: readonly ActionType[],
+): boolean {
+    if ((item.done || '').trim().toUpperCase() === 'Y') return true;
+    const rec = item as unknown as Record<string, unknown>;
+    for (const action of actions) {
+        const taskId = String(item[getTaskIdColumnName(action)] || '').trim();
+        if (taskId && taskId !== 'TaskIsEnglishAndIsDisabledForEnglish') return true;
+        if (rec[`${action} FreeCamp Item`]) return true;
+        if (String(item[getCompleteDateColumnName(action)] || '').trim()) return true;
+    }
+    return false;
+}
+
+/**
+ * Delete an unstarted project row from the `main` worksheet.
+ * Verifies the live Excel cell in the `文件` column still matches before deleting,
+ * preventing accidental deletion of the wrong row if the sheet changed externally.
+ */
+export async function deleteMainSheetRow(
+    ops: ISheetDataOps,
+    headers: string[],
+    item: IOperationWithLineNumberAndParentTaskId,
+    log: DebugLog,
+): Promise<{ shiftedUp: boolean }> {
+    const physicalRow = item.itemPositionOnSheet + 1;
+    if (physicalRow < 2) {
+        throw new Error(`Invalid sheet row ${physicalRow}; refusing to delete header row.`);
+    }
+    const fileColIdx = headers.indexOf('文件');
+    if (fileColIdx >= 0) {
+        const colLetter = _toExcelCol(fileColIdx + 1);
+        const addr = `${colLetter}${physicalRow}:${colLetter}${physicalRow}`;
+        const live = await ops.readRange('main', addr);
+        const liveVal = String(live.values?.[0]?.[0] ?? '').trim();
+        const expectedVal = String(item.文件 || '').trim();
+        if (liveVal !== expectedVal) {
+            throw new Error(
+                `Excel row ${physicalRow} now contains "${liveVal || '(empty)'}" instead of "${expectedVal || '(empty)'}". Click Reload and try again.`
+            );
+        }
+    }
+    if (ops.deleteRow) {
+        await ops.deleteRow('main', item.itemPositionOnSheet);
+        log.doLog(`deleteMainSheetRow: deleted row ${physicalRow} ("${item.文件 || ''}")`);
+        return { shiftedUp: true };
+    }
+    // Fallback for sheet backends without row deletion (e.g. Google Sheets): clear the row values.
+    await ops.autoUpdateValues('main', [headers.map(() => '')], { row: item.itemPositionOnSheet, col: 0 });
+    log.doLog(`deleteMainSheetRow: cleared row ${physicalRow} ("${item.文件 || ''}")`);
+    return { shiftedUp: false };
+}
 
 export async function main(ops: ISheetDataOps, freedCampOps: FreedCampOps, freedCampLoginParams: FreedCampLoginParams, lineNumber: number, log: DebugLog, opStr?: string) {
     const opsAndTemplates = await getOpsAndMainList(ops, log);
