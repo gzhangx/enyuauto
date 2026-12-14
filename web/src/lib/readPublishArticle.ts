@@ -1,5 +1,5 @@
 import * as mammoth from 'mammoth';
-import { getDocument, GlobalWorkerOptions } from 'pdfjs-dist';
+import { getDocument, GlobalWorkerOptions, version } from 'pdfjs-dist';
 import {
     downloadDriveItemContent,
     listFolderFiles,
@@ -8,7 +8,7 @@ import {
     type SiblingFileInfo,
 } from './msGraphConfig';
 
-GlobalWorkerOptions.workerSrc = 'https://unpkg.com/pdfjs-dist@6.4.299/build/pdf.worker.min.mjs';
+GlobalWorkerOptions.workerSrc = `${import.meta.env.BASE_URL}pdf.worker.min.js?v=${version}`;
 
 type ArticleMeta = {
     title?: string;
@@ -131,7 +131,7 @@ export async function pickDefaultPublishSample(
             // Unreadable PDF is not the 范本.
         }
     }
-    return undefined;
+    return pickPdf(files) || pickDocx(files);
 }
 
 /** PDF/docx extraction often inserts a space between every Chinese character. */

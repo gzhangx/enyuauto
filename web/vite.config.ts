@@ -1,6 +1,24 @@
+import { copyFileSync, mkdirSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import type { Connect, Plugin } from 'vite'
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
+
+const webRoot = dirname(fileURLToPath(import.meta.url))
+
+/** Same-origin worker. GitHub Pages cannot run the pdf.js worker from unpkg. */
+function pdfWorkerPlugin(): Plugin {
+  const copy = () => {
+    const dest = resolve(webRoot, 'public/pdf.worker.min.js')
+    mkdirSync(dirname(dest), { recursive: true })
+    copyFileSync(resolve(webRoot, 'node_modules/pdfjs-dist/build/pdf.worker.min.mjs'), dest)
+  }
+  return {
+    name: 'pdf-worker',
+    config: copy,
+  }
+}
 
 const FREEDCAMP_BOUNDARY = '----geckoformboundarya5436b018dcf600688cc0244d5319984'
 
@@ -263,7 +281,7 @@ function localFreedcampDevApi(): Plugin {
 
 // https://vite.dev/config/
 export default defineConfig({
-  plugins: [react(), localFreedcampDevApi()],
+  plugins: [react(), localFreedcampDevApi(), pdfWorkerPlugin()],
   base: '/enyuauto/',
   server: {
     proxy: {
