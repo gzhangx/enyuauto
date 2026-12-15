@@ -809,8 +809,11 @@ export async function uploadFileToSharePointFolder(
   msToken: string,
   folderId: string,
   file: File,
+  driveId?: string,
 ): Promise<{ id: string; name: string; webUrl: string }> {
-  const driveRoot = await resolveSiteGraphDriveRoot(msToken);
+  const driveRoot = driveId
+    ? `https://graph.microsoft.com/v1.0/drives/${encodeURIComponent(driveId)}`
+    : await resolveSiteGraphDriveRoot(msToken);
   const safeName = file.name.replace(/[/\\]+/g, '_').trim() || 'upload';
   const encodedName = encodeURIComponent(safeName);
 
@@ -883,6 +886,40 @@ export async function uploadFileToSharePointFolder(
     id: uploaded?.id || '',
     name: uploaded?.name || safeName,
     webUrl: uploaded?.webUrl || '',
+  };
+}
+
+/** Upload into the same SharePoint folder as `source`, leaving `source` itself in place. */
+export async function uploadFileNextToDriveItem(
+  msToken: string,
+  source: SharePointFileRef,
+  file: File,
+): Promise<SiblingFileInfo> {
+  if (!source.driveId || !source.itemId) {
+    throw new Error(`Cannot find the folder of ${source.name || 'the PDF'}.`);
+  }
+  const infoRes = await fetch(
+    `https://graph.microsoft.com/v1.0/drives/${encodeURIComponent(source.driveId)}/items/${encodeURIComponent(source.itemId)}?$select=parentReference`,
+    { headers: { Authorization: `Bearer ${msToken}` } },
+  );
+  if (!infoRes.ok) {
+    const body = await infoRes.json().catch(() => ({}));
+    throw new Error((body as { error?: { message?: string } })?.error?.message || infoRes.statusText);
+  }
+  const info = await infoRes.json() as { parentReference?: { id?: string; driveId?: string } };
+  const folderId = info.parentReference?.id;
+  const driveId = info.parentReference?.driveId || source.driveId;
+  if (!folderId) {
+    throw new Error(`Cannot find the folder of ${source.name}.`);
+  }
+  const saved = await uploadFileToSharePointFolder(msToken, folderId, file, driveId);
+  return {
+    driveId,
+    itemId: saved.id,
+    name: saved.name,
+    webUrl: saved.webUrl,
+    lastModified: new Date().toISOString(),
+    folderName: source.folderName,
   };
 }
 

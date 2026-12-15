@@ -27,6 +27,8 @@ import {
   getActionFilePlan,
   buildFilledTaskTemplate,
   findFreedCampUserForEditor,
+  editorNameInTemplate,
+  replaceTemplateEditorName,
 } from '../../shared/main_ops';
 import type { ActionType } from '../../shared/types';
 import { ErrorDialog } from './ErrorDialog';
@@ -37,8 +39,9 @@ import type { FreedCampLoginParams, LoginResponse } from '../../shared/freedcamp
 import { getTaskIdColumnName, type IOperationWithLineNumberAndParentTaskId } from '../../shared/opsTypes';
 import { renderActionCell, renderSyncActionCell, type RenderActionCellDeps } from './projectsPageUtil/render_action_cell';
 import { fetchOneDriveChildren } from './MicrosoftOneDrivePage';
-import { createProjectFolderFromScratch, deleteSharePointProjectFolder, listFoldersFiles, listSiblingFiles, type SiblingFileInfo } from '../lib/msGraphConfig';
+import { createProjectFolderFromScratch, deleteSharePointProjectFolder, downloadDriveItemContent, listFoldersFiles, listSiblingFiles, uploadFileNextToDriveItem, type SiblingFileInfo } from '../lib/msGraphConfig';
 import { pickDefaultPublishSample } from '../lib/readPublishArticle';
+import { convertPdfFileToDocx } from '../lib/pdfToDocx';
 import { CATEGORY_ALIASES, ORIGINAL_MATERIALS_SUBFOLDER, PROJECT_SUBFOLDERS } from '../lib/newProjectForm';
 
 
@@ -116,6 +119,10 @@ const folderShortLabel = (folderName?: string): string => {
   const match = folderName.match(/^(\d+)/);
   return match ? `folder ${match[1]}` : folderName;
 };
+
+const WORD_FILE = /\.(doc|docx)$/i;
+const PDF_FILE = /\.pdf$/i;
+const NO_WORD_FILE = '不能发任务，因为没有 Word 文件。';
 
 const emptySourceFileHint = (action: ActionType, plan: ReturnType<typeof getActionFilePlan>): string => {
   if (action === '二校') return 'Create 校对 first, or put the first-proof file in folder 1';
@@ -254,11 +261,17 @@ export const ProjectsPage = ({ onNavigateToFreedCamp }: { onNavigateToFreedCamp?
     currentName?: string;
     selectedItemId?: string;
     error?: string;
+    pdfCandidates?: SiblingFileInfo[];
+    wordBlocked?: boolean;
   };
   const [createTasksDialog, setCreateTasksDialog] = useState<CreateTasksDialogState | null>(null);
+  const [convertingTaskPdf, setConvertingTaskPdf] = useState(false);
+  const [taskPdfChoiceId, setTaskPdfChoiceId] = useState('');
   const sheetOpsRef = useRef<Awaited<ReturnType<typeof getSheetOps>> | null>(null);
   const previewRef = useRef<HTMLDivElement | null>(null);
+  const writingPreviewRef = useRef(false);
   const lastPreviewKeyRef = useRef('');
+  const previewRequestRef = useRef(0);
   const { logMessages, doLog, criticalError, closeCriticalError } = useLogger(60000);
   const [showLogPanel, setShowLogPanel] = useState(false);
   const [cachedToken, setCachedToken] = useState<{ token: LoginResponse; timestamp: number } | null>(null);
@@ -323,9 +336,44 @@ export const ProjectsPage = ({ onNavigateToFreedCamp }: { onNavigateToFreedCamp?
         const mainFolder = operation.mainFolder.trim();
         listFoldersFiles(msToken, mainFolder, plan.sourceFolders)
           .then(async (files) => {
-            const raw = files.length > 0 || !plan.fallbackFolders?.length
+            let raw = files.length > 0 || !plan.fallbackFolders?.length
               ? files
               : await listFoldersFiles(msToken, mainFolder, plan.fallbackFolders);
+            if (plan.requiresWord) {
+              const wordsIn = (items: SiblingFileInfo[]) => items.filter((file) => WORD_FILE.test(file.name));
+              const pdfsIn = (items: SiblingFileInfo[]) => items.filter((file) => PDF_FILE.test(file.name));
+              if (!wordsIn(raw).length && plan.fallbackFolders?.length && files.length > 0) {
+                const extra = await listFoldersFiles(msToken, mainFolder, plan.fallbackFolders);
+                if (wordsIn(extra).length) raw = extra;
+                else if (!pdfsIn(raw).length) raw = [...raw, ...extra];
+              }
+              const wordFiles = wordsIn(raw);
+              const pdfFiles = pdfsIn(raw);
+              if (wordFiles.length > 0) {
+                const destFile = destFolder ? wordFiles.find((file) => file.folderName === destFolder) : undefined;
+                setPick(action, {
+                  status: 'ready',
+                  sourceColumn,
+                  destFolder,
+                  files: wordFiles,
+                  selectedItemId: destFile?.itemId || wordFiles[0].itemId,
+                });
+              } else if (pdfFiles.length > 0) {
+                setPick(action, {
+                  status: 'ready',
+                  sourceColumn,
+                  destFolder,
+                  files: [],
+                  pdfCandidates: pdfFiles,
+                  selectedItemId: '',
+                });
+              } else if (raw.length === 0) {
+                setPick(action, { status: 'error', sourceColumn, destFolder, files: [], error: emptySourceFileHint(action, plan) });
+              } else {
+                setPick(action, { status: 'error', sourceColumn, destFolder, files: [], error: NO_WORD_FILE });
+              }
+              return;
+            }
             const listed = plan.fileExtensions?.length
               ? raw.filter((file) => plan.fileExtensions!.some((ext) => file.name.toLowerCase().endsWith(ext.toLowerCase())))
               : raw;
@@ -365,6 +413,24 @@ export const ProjectsPage = ({ onNavigateToFreedCamp }: { onNavigateToFreedCamp?
     }
   }, [createTasksDialog, msToken, combinedOpsAndData]);
 
+  const chooseEditor = (action: ActionType, shortName: string) => {
+    if (!combinedOpsAndData) return;
+    const ops = combinedOpsAndData;
+    setCreateTasksDialog((prev) => {
+      if (!prev) return prev;
+      const from = editorNameInTemplate(prev.selectedEditor?.[action] || '', ops);
+      const to = editorNameInTemplate(shortName, ops);
+      const current = prev.previewHtml?.[action] || '';
+      const patched = replaceTemplateEditorName(current, from, to);
+      return {
+        ...prev,
+        selectedEditor: { ...(prev.selectedEditor || {}), [action]: shortName },
+        previewHtml: patched === current ? prev.previewHtml : { ...(prev.previewHtml || {}), [action]: patched },
+        previewDirty: { ...(prev.previewDirty || {}), [action]: false },
+      };
+    });
+  };
+
   useEffect(() => {
     if (!createTasksDialog || !combinedOpsAndData) return;
     const action = createTasksDialog.focusedAction;
@@ -376,15 +442,16 @@ export const ProjectsPage = ({ onNavigateToFreedCamp }: { onNavigateToFreedCamp?
     const useAI = createTasksDialog.useAITemplate[action] !== false;
     const useEnglish = createTasksDialog.useEnglishTemplate[action] === true;
     const fileId = pick?.selectedItemId || '';
-    const previewKey = `${action}|${editor}|${fileId}|${useAI}|${useEnglish}|${msToken ? 'ms' : 'noms'}`;
+    const previewKey = `${action}|${fileId}|${useAI}|${useEnglish}|${msToken ? 'ms' : 'noms'}`;
     if (lastPreviewKeyRef.current === previewKey) return;
     lastPreviewKeyRef.current = previewKey;
-    let cancelled = false;
+    const requestId = ++previewRequestRef.current;
     const operation = {
       ...createTasksDialog.operation,
       ...(editor ? { [action]: editor } : {}),
     } as IOperationWithLineNumberAndParentTaskId;
     const pickedFile = pick?.files.find((file) => file.itemId === pick.selectedItemId);
+    const ops = combinedOpsAndData;
     setCreateTasksDialog((prev) => prev && prev.focusedAction === action
       ? { ...prev, previewStatus: { ...(prev.previewStatus || {}), [action]: 'loading' } }
       : prev);
@@ -392,7 +459,7 @@ export const ProjectsPage = ({ onNavigateToFreedCamp }: { onNavigateToFreedCamp?
     buildFilledTaskTemplate({
       action,
       operation,
-      combined: combinedOpsAndData,
+      combined: ops,
       oneDriveDirInfos: createTasksDialog.oneDriveFolders,
       useAI: createTasksDialog.actions.find((row) => row.action === action)?.hasAITemplate ? useAI : false,
       useEnglish,
@@ -401,17 +468,20 @@ export const ProjectsPage = ({ onNavigateToFreedCamp }: { onNavigateToFreedCamp?
       log,
       msToken: msToken || undefined,
     }).then((html) => {
-      if (cancelled) return;
+      if (previewRequestRef.current !== requestId) return;
       setCreateTasksDialog((prev) => {
         if (!prev || prev.focusedAction !== action || prev.previewDirty?.[action]) return prev;
+        const baked = editorNameInTemplate(editor, ops);
+        const wanted = editorNameInTemplate(prev.selectedEditor?.[action] || '', ops);
+        const stamped = replaceTemplateEditorName(html, baked, wanted);
         return {
           ...prev,
-          previewHtml: { ...(prev.previewHtml || {}), [action]: `<!--${previewKey}-->${html}` },
+          previewHtml: { ...(prev.previewHtml || {}), [action]: `<!--${previewKey}-->${stamped}` },
           previewStatus: { ...(prev.previewStatus || {}), [action]: 'ready' },
         };
       });
     }).catch((error: unknown) => {
-      if (cancelled) return;
+      if (previewRequestRef.current !== requestId) return;
       setCreateTasksDialog((prev) => prev && prev.focusedAction === action
         ? {
             ...prev,
@@ -420,7 +490,6 @@ export const ProjectsPage = ({ onNavigateToFreedCamp }: { onNavigateToFreedCamp?
           }
         : prev);
     });
-    return () => { cancelled = true; };
   }, [
     combinedOpsAndData,
     createTasksDialog?.focusedAction,
@@ -441,7 +510,9 @@ export const ProjectsPage = ({ onNavigateToFreedCamp }: { onNavigateToFreedCamp?
     const html = createTasksDialog?.previewHtml?.[action] || '';
     const visible = html.replace(/^<!--.*?-->/, '');
     if (previewRef.current.innerHTML !== visible) {
+      writingPreviewRef.current = true;
       previewRef.current.innerHTML = visible;
+      window.setTimeout(() => { writingPreviewRef.current = false; }, 0);
     }
   }, [createTasksDialog?.focusedAction, createTasksDialog?.previewHtml, createTasksDialog?.previewDirty]);
 
@@ -504,6 +575,20 @@ export const ProjectsPage = ({ onNavigateToFreedCamp }: { onNavigateToFreedCamp?
         </div>
       );
     }
+    if (plan?.requiresWord && pick.wordBlocked) {
+      return (
+        <div className="ctd-source">
+          <span className="ctd-warning">{NO_WORD_FILE}</span>
+        </div>
+      );
+    }
+    if (plan?.requiresWord && pick.files.length === 0 && pick.pdfCandidates?.length) {
+      return (
+        <div className="ctd-source">
+          <span className="ctd-warning">没有 Word 文件。可以把 PDF 转成 Word 后再发任务。原来的 PDF 会留在文件夹里。</span>
+        </div>
+      );
+    }
     if (plan?.articleSample) {
       return (
         <div className="ctd-source">
@@ -525,7 +610,7 @@ export const ProjectsPage = ({ onNavigateToFreedCamp }: { onNavigateToFreedCamp?
     if (destFolder && selected && !alreadyInDest) {
       return (
         <div className="ctd-source">
-          <span className="ctd-source-label">Will copy</span>
+          <span className="ctd-source-label">{plan?.requiresWord ? 'Word file' : 'Will copy'}</span>
           {fileSelect}
           <span className="ctd-source-label">into folder {destFolderName}.</span>
           {openLink}
@@ -535,7 +620,7 @@ export const ProjectsPage = ({ onNavigateToFreedCamp }: { onNavigateToFreedCamp?
     if (destFolder && selected && alreadyInDest) {
       return (
         <div className="ctd-source">
-          <span className="ctd-source-label">Using</span>
+          <span className="ctd-source-label">{plan?.requiresWord ? 'Word file' : 'Using'}</span>
           {fileSelect}
           <span className="ctd-source-label">already in folder {destFolderName}.</span>
           {openLink}
@@ -549,6 +634,55 @@ export const ProjectsPage = ({ onNavigateToFreedCamp }: { onNavigateToFreedCamp?
         {openLink}
       </div>
     );
+  };
+
+  const declineWordConversion = (action: ActionType) => {
+    setCreateTasksDialog((prev) => {
+      const pick = prev?.sourceFiles?.[action];
+      if (!prev || !pick) return prev;
+      return {
+        ...prev,
+        sourceFiles: { ...prev.sourceFiles, [action]: { ...pick, wordBlocked: true } },
+      };
+    });
+    setErrorDialog({ show: true, message: NO_WORD_FILE });
+  };
+
+  const convertTaskPdf = async (action: ActionType, pdf: SiblingFileInfo) => {
+    if (!msToken || convertingTaskPdf) return;
+    setConvertingTaskPdf(true);
+    try {
+      const buffer = await downloadDriveItemContent(msToken, pdf);
+      const pdfFile = new File([buffer], pdf.name, { type: 'application/pdf' });
+      const docx = await convertPdfFileToDocx(pdfFile);
+      const saved = await uploadFileNextToDriveItem(msToken, pdf, docx);
+      lastPreviewKeyRef.current = '';
+      setCreateTasksDialog((prev) => {
+        const pick = prev?.sourceFiles?.[action];
+        if (!prev || !pick) return prev;
+        return {
+          ...prev,
+          sourceFiles: {
+            ...prev.sourceFiles,
+            [action]: {
+              ...pick,
+              status: 'ready',
+              files: [saved, ...pick.files.filter((file) => WORD_FILE.test(file.name))],
+              selectedItemId: saved.itemId,
+              wordBlocked: false,
+              error: undefined,
+            },
+          },
+        };
+      });
+    } catch (error) {
+      setErrorDialog({
+        show: true,
+        message: error instanceof Error ? error.message : `无法把「${pdf.name}」转成 Word。`,
+      });
+    } finally {
+      setConvertingTaskPdf(false);
+    }
   };
 
   const getEligibleEditors = (row: { action: ActionType; hasAITemplate?: boolean }) => {
@@ -597,14 +731,7 @@ export const ProjectsPage = ({ onNavigateToFreedCamp }: { onNavigateToFreedCamp?
                 info.shortNameOnFreedCamp === selectedName ? 'ctd-row-selected' : '',
                 leave ? 'ctd-row-leave' : '',
               ].join(' ').trim()}
-              onClick={() => {
-                setCreateTasksDialog((prev) => {
-                  if (!prev) return prev;
-                  const selectedEditor = { ...(prev.selectedEditor || {}) };
-                  selectedEditor[row.action] = info.shortNameOnFreedCamp;
-                  return { ...prev, selectedEditor };
-                });
-              }}
+              onClick={() => chooseEditor(row.action, info.shortNameOnFreedCamp)}
             >
               <td>
                 {info.fullNamePN || info.shortNameOnFreedCamp}
@@ -1431,16 +1558,7 @@ export const ProjectsPage = ({ onNavigateToFreedCamp }: { onNavigateToFreedCamp?
                         <select
                           className="ctd-input"
                           value={createTasksDialog.selectedEditor?.[row.action] ?? ''}
-                          onChange={(e) => {
-                            const val = e.target.value;
-                            lastPreviewKeyRef.current = '';
-                            setCreateTasksDialog((prev) => {
-                              if (!prev) return prev;
-                              const selectedEditor = { ...(prev.selectedEditor || {}) };
-                              selectedEditor[row.action] = val;
-                              return { ...prev, selectedEditor, previewDirty: { ...(prev.previewDirty || {}), [row.action]: false } };
-                            });
-                          }}
+                          onChange={(e) => chooseEditor(row.action, e.target.value)}
                         >
                           <option value="">(select editor)</option>
                           {getEligibleEditors(row).map((info) => {
@@ -1508,7 +1626,17 @@ export const ProjectsPage = ({ onNavigateToFreedCamp }: { onNavigateToFreedCamp?
                                   if (checked && current && isHumanForAction(currentInfo?.group, row.action)) {
                                     selectedEditor[row.action] = '';
                                   }
-                                  return { ...prev, useAITemplate, selectedEditor, previewDirty: { ...(prev.previewDirty || {}), [row.action]: false } };
+                                  const from = editorNameInTemplate(current || '', combinedOpsAndData);
+                                  const to = editorNameInTemplate(selectedEditor[row.action] || '', combinedOpsAndData);
+                                  const currentHtml = prev.previewHtml?.[row.action] || '';
+                                  const patched = replaceTemplateEditorName(currentHtml, from, to);
+                                  return {
+                                    ...prev,
+                                    useAITemplate,
+                                    selectedEditor,
+                                    previewHtml: patched === currentHtml ? prev.previewHtml : { ...(prev.previewHtml || {}), [row.action]: patched },
+                                    previewDirty: { ...(prev.previewDirty || {}), [row.action]: false },
+                                  };
                                 });
                               }}
                             />
@@ -1544,6 +1672,7 @@ export const ProjectsPage = ({ onNavigateToFreedCamp }: { onNavigateToFreedCamp?
                         contentEditable
                         suppressContentEditableWarning
                         onInput={() => {
+                          if (writingPreviewRef.current) return;
                           const html = previewRef.current?.innerHTML || '';
                           setCreateTasksDialog((prev) => prev && {
                             ...prev,
@@ -1587,6 +1716,15 @@ export const ProjectsPage = ({ onNavigateToFreedCamp }: { onNavigateToFreedCamp?
                     });
                     return;
                   }
+                  const filePlan = getFilePlan(action);
+                  if (filePlan?.requiresWord) {
+                    const pick = dlg.sourceFiles?.[action];
+                    const picked = pick?.files.find((item) => item.itemId === pick.selectedItemId);
+                    if (!picked || !WORD_FILE.test(picked.name)) {
+                      setErrorDialog({ show: true, message: NO_WORD_FILE });
+                      return;
+                    }
+                  }
                   const editorInfo = combinedOpsAndData.opsConfig.editorInfoAry.find((info) => info.shortNameOnFreedCamp === editor);
                   const fcUser = findFreedCampUserForEditor(editor, combinedOpsAndData);
                   const assignee = editorInfo?.fullNamePN || fcUser?.full_name || editor;
@@ -1600,6 +1738,63 @@ export const ProjectsPage = ({ onNavigateToFreedCamp }: { onNavigateToFreedCamp?
           </div>
         </div>
       )}
+
+      {(() => {
+        const action = createTasksDialog?.focusedAction;
+        const pick = action ? createTasksDialog?.sourceFiles?.[action] : undefined;
+        const plan = action ? getFilePlan(action) : undefined;
+        const pdfs = pick?.pdfCandidates || [];
+        const hasWord = !!pick?.files.some((file) => WORD_FILE.test(file.name));
+        if (!action || !plan?.requiresWord || pick?.status !== 'ready' || pick.wordBlocked || hasWord || pdfs.length === 0) {
+          return null;
+        }
+        const chosen = pdfs.find((file) => file.itemId === taskPdfChoiceId) || pdfs[0];
+        return (
+          <div
+            style={{
+              position: 'fixed',
+              inset: 0,
+              backgroundColor: 'rgba(0, 0, 0, 0.55)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              zIndex: 2200,
+            }}
+          >
+            <div className="ctd-confirm" onClick={(event) => event.stopPropagation()}>
+              <p>
+                没有 Word 文件。要把 PDF「{chosen.name}」转成 Word 再发{action}任务吗？原来的 PDF 会留在文件夹里。转出来的是可编辑文字，图片和原来的排版不会保留。
+              </p>
+              {pdfs.length > 1 && (
+                <select
+                  className="ctd-input"
+                  value={chosen.itemId}
+                  disabled={convertingTaskPdf}
+                  onChange={(event) => setTaskPdfChoiceId(event.target.value)}
+                >
+                  {pdfs.map((file) => (
+                    <option key={file.itemId} value={file.itemId}>
+                      {file.folderName ? `/${file.folderName}/${file.name}` : file.name}
+                    </option>
+                  ))}
+                </select>
+              )}
+              {convertingTaskPdf && <div className="ctd-muted">正在把 PDF 转成 Word…</div>}
+              <div className="ctd-footer">
+                <button type="button" className="ctd-cancel" disabled={convertingTaskPdf} onClick={() => declineWordConversion(action)}>不转</button>
+                <button
+                  type="button"
+                  className="btn btn-create"
+                  disabled={convertingTaskPdf}
+                  onClick={() => { void convertTaskPdf(action, chosen); }}
+                >
+                  转成 Word
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {createConfirm && (
         <div

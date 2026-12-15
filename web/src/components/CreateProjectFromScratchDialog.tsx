@@ -1,4 +1,5 @@
 import { useMemo, useRef, useState } from 'react';
+import { convertPdfFileToDocx } from '../lib/pdfToDocx';
 import type { NewProjectValues } from './AddProjectDialog';
 import {
     categoryHasNoArticleTitle,
@@ -32,6 +33,9 @@ type CreateProjectFromScratchDialogProps = {
     onCreate: (input: CreateProjectFromScratchInput) => void;
 };
 
+const WORD_FILE = /\.(doc|docx)$/i;
+const PDF_FILE = /\.pdf$/i;
+
 function formatFileSize(bytes: number): string {
     if (bytes < 1024) return `${bytes} B`;
     if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -51,6 +55,9 @@ export function CreateProjectFromScratchDialog({
     const fileInputRef = useRef<HTMLInputElement | null>(null);
     const [files, setFiles] = useState<File[]>([]);
     const [dragOver, setDragOver] = useState(false);
+    const [pdfPrompt, setPdfPrompt] = useState<File[]>([]);
+    const [converting, setConverting] = useState(false);
+    const [fileNotice, setFileNotice] = useState('');
     const [form, setForm] = useState(() => ({
         date: todayLocalIsoDate(),
         category: '',
@@ -76,21 +83,68 @@ export function CreateProjectFromScratchDialog({
     const folderName = toSharePointProjectFolderName(form.date, form.category, form.author, form.title);
     const fullSharePointPath = parentPath && folderName ? `${parentPath}/${folderName}` : '';
 
-    const addPickedFiles = (picked: FileList | File[]) => {
-        const incoming = Array.from(picked);
-        if (incoming.length === 0) return;
+    const appendFiles = (incoming: File[]) => {
         setFiles((prev) => {
-            const seen = new Set(prev.map((file) => `${file.name}::${file.size}::${file.lastModified}`));
+            const seen = new Set(prev.map((file) => file.name.toLowerCase()));
             const next = [...prev];
             for (const file of incoming) {
-                const key = `${file.name}::${file.size}::${file.lastModified}`;
-                if (!seen.has(key)) {
-                    seen.add(key);
-                    next.push(file);
-                }
+                const key = file.name.toLowerCase();
+                if (seen.has(key)) continue;
+                seen.add(key);
+                next.push(file);
             }
             return next;
         });
+    };
+
+    const addPickedFiles = (picked: FileList | File[]) => {
+        const incoming = Array.from(picked);
+        if (incoming.length === 0) return;
+        const word: File[] = [];
+        const pdfs: File[] = [];
+        const rejected: string[] = [];
+        for (const file of incoming) {
+            if (WORD_FILE.test(file.name)) word.push(file);
+            else if (PDF_FILE.test(file.name)) pdfs.push(file);
+            else rejected.push(file.name);
+        }
+        if (word.length) appendFiles(word);
+        const already = new Set(files.map((file) => file.name.toLowerCase()));
+        const newPdfs = pdfs.filter((file) => !already.has(file.name.toLowerCase()));
+        if (newPdfs.length) {
+            appendFiles(newPdfs);
+            setPdfPrompt((prev) => {
+                const seen = new Set(prev.map((file) => file.name.toLowerCase()));
+                const next = [...prev];
+                for (const file of newPdfs) {
+                    const key = file.name.toLowerCase();
+                    if (seen.has(key)) continue;
+                    seen.add(key);
+                    next.push(file);
+                }
+                return next;
+            });
+        }
+        setFileNotice(rejected.length ? `只接受 Word 和 PDF，已跳过：${rejected.join('、')}` : '');
+    };
+
+    const convertPromptedPdfs = async () => {
+        if (pdfPrompt.length === 0 || converting) return;
+        setConverting(true);
+        setFileNotice('');
+        const converted: File[] = [];
+        const errors: string[] = [];
+        for (const file of pdfPrompt) {
+            try {
+                converted.push(await convertPdfFileToDocx(file));
+            } catch (error) {
+                errors.push(error instanceof Error ? error.message : `无法转换 ${file.name}`);
+            }
+        }
+        if (converted.length) appendFiles(converted);
+        setConverting(false);
+        setPdfPrompt([]);
+        if (errors.length) setFileNotice(errors.join(' '));
     };
 
     const removeFileAt = (index: number) => {
@@ -153,7 +207,8 @@ export function CreateProjectFromScratchDialog({
         && folderName
         && form.slug.trim()
         && !duplicateProject
-        && !saving,
+        && !saving
+        && !converting,
     );
 
     const submit = () => {
@@ -178,14 +233,14 @@ export function CreateProjectFromScratchDialog({
     };
 
     return (
-        <div className="scratch-backdrop" onClick={() => { if (!saving) onClose(); }}>
+        <div className="scratch-backdrop" onClick={() => { if (!saving && !converting) onClose(); }}>
             <div className="scratch-dialog" onClick={(event) => event.stopPropagation()}>
                 <div className="scratch-header">
                     <div>
                         <h2>Add a New Project</h2>
                         <p>Upload original file(s), create the SharePoint folder &amp; 6 subfolders, and add the row to Excel.</p>
                     </div>
-                    <button type="button" className="scratch-close" onClick={onClose} disabled={saving} aria-label="Close">×</button>
+                    <button type="button" className="scratch-close" onClick={onClose} disabled={saving || converting} aria-label="Close">×</button>
                 </div>
 
                 <div className="scratch-body">
@@ -199,13 +254,13 @@ export function CreateProjectFromScratchDialog({
                             className={`scratch-dropzone scratch-span${dragOver ? ' scratch-dropzone-over' : ''}`}
                             onDragOver={(event) => {
                                 event.preventDefault();
-                                if (!saving) setDragOver(true);
+                                if (!saving && !converting) setDragOver(true);
                             }}
                             onDragLeave={() => setDragOver(false)}
                             onDrop={(event) => {
                                 event.preventDefault();
                                 setDragOver(false);
-                                if (!saving && event.dataTransfer.files?.length) {
+                                if (!saving && !converting && event.dataTransfer.files?.length) {
                                     addPickedFiles(event.dataTransfer.files);
                                 }
                             }}
@@ -214,7 +269,8 @@ export function CreateProjectFromScratchDialog({
                                 ref={fileInputRef}
                                 type="file"
                                 multiple
-                                disabled={saving}
+                                accept=".doc,.docx,.pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/pdf"
+                                disabled={saving || converting}
                                 style={{ display: 'none' }}
                                 onChange={(event) => {
                                     if (event.target.files?.length) {
@@ -227,15 +283,16 @@ export function CreateProjectFromScratchDialog({
                                 <button
                                     type="button"
                                     className="scratch-pick-btn"
-                                    disabled={saving}
+                                    disabled={saving || converting}
                                     onClick={() => fileInputRef.current?.click()}
                                 >
                                     Choose File(s)
                                 </button>
                                 <span className="scratch-drop-hint">
-                                    or drag &amp; drop here — uploaded into <strong>{ORIGINAL_MATERIALS_SUBFOLDER}</strong> with original names
+                                    Word 和 PDF 都会上传。PDF 是原始记录，可以选择再转一份 Word。上传到 <strong>{ORIGINAL_MATERIALS_SUBFOLDER}</strong>
                                 </span>
                             </div>
+                            {fileNotice && <div className="scratch-note scratch-file-notice">{fileNotice}</div>}
                             {files.length > 0 && (
                                 <ul className="scratch-file-list">
                                     {files.map((file, index) => (
@@ -403,8 +460,28 @@ export function CreateProjectFromScratchDialog({
                     )}
                 </div>
 
+                {pdfPrompt.length > 0 && (
+                    <div className="scratch-confirm-backdrop" onClick={(event) => event.stopPropagation()}>
+                        <div className="scratch-confirm" role="dialog" aria-labelledby="pdf-convert-title">
+                            <h3 id="pdf-convert-title">PDF 会保留，要再转一份 Word 吗？</h3>
+                            <p>
+                                下面的 PDF 会作为原始记录上传。是否再根据文字生成一份 Word？
+                                转出来的是可编辑文字，原来的图片和排版不会保留。
+                            </p>
+                            <ul>
+                                {pdfPrompt.map((file) => <li key={file.name}>{file.name}</li>)}
+                            </ul>
+                            {converting && <div className="scratch-progress">正在转换成 Word…</div>}
+                            <div className="scratch-confirm-actions">
+                                <button type="button" className="scratch-cancel" disabled={converting} onClick={() => setPdfPrompt([])}>只留 PDF</button>
+                                <button type="button" className="btn btn-create" disabled={converting} onClick={() => { void convertPromptedPdfs(); }}>同时转成 Word</button>
+                            </div>
+                        </div>
+                    </div>
+                )}
+
                 <div className="scratch-actions">
-                    <button type="button" className="scratch-cancel" onClick={onClose} disabled={saving}>Cancel</button>
+                    <button type="button" className="scratch-cancel" onClick={onClose} disabled={saving || converting}>Cancel</button>
                     <button type="button" className="btn btn-create" onClick={submit} disabled={!canCreate}>
                         {saving ? (progressText || 'Creating…') : 'Create Project'}
                     </button>
@@ -422,6 +499,7 @@ export function CreateProjectFromScratchDialog({
                     padding: 1.25rem;
                 }
                 .scratch-dialog {
+                    position: relative;
                     display: flex;
                     flex-direction: column;
                     width: min(780px, 100%);
@@ -571,6 +649,52 @@ export function CreateProjectFromScratchDialog({
                     font-size: 0.85rem;
                     color: #4b5d70;
                 }
+                .scratch-file-notice { margin-top: 0.7rem; }
+                .scratch-confirm-backdrop {
+                    position: absolute;
+                    inset: 0;
+                    background: rgba(33, 37, 41, 0.45);
+                    display: flex;
+                    align-items: center;
+                    justify-content: center;
+                    z-index: 3;
+                    padding: 1.25rem;
+                }
+                .scratch-confirm {
+                    width: min(460px, 100%);
+                    background: #fff;
+                    color: #212529;
+                    border-radius: 10px;
+                    padding: 1.1rem 1.2rem 1rem;
+                    box-shadow: 0 12px 40px rgba(15, 40, 70, 0.35);
+                }
+                .scratch-confirm h3 {
+                    margin: 0 0 0.55rem;
+                    padding: 0;
+                    background: none;
+                    color: #1f4b7a;
+                    border-radius: 0;
+                    font-size: 1.05rem;
+                    letter-spacing: 0;
+                }
+                .scratch-confirm p {
+                    margin: 0 0 0.7rem;
+                    font-size: 0.9rem;
+                    line-height: 1.45;
+                }
+                .scratch-confirm ul {
+                    margin: 0 0 0.85rem;
+                    padding-left: 1.2rem;
+                    font-size: 0.88rem;
+                    color: #1f4b7a;
+                }
+                .scratch-confirm-actions {
+                    display: flex;
+                    justify-content: flex-end;
+                    gap: 10px;
+                }
+                .scratch-confirm-actions .btn:disabled,
+                .scratch-confirm-actions .scratch-cancel:disabled { opacity: 0.55; cursor: not-allowed; }
                 .scratch-file-list {
                     list-style: none;
                     margin: 0.7rem 0 0;

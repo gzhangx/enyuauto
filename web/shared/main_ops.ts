@@ -775,6 +775,8 @@ export type ActionFilePlan = {
     articleSample?: boolean;
     linkPlaceholder?: string;
     fileExtensions?: string[];
+    /** The task file must be Word. A PDF may be converted first; the original PDF stays in the folder. */
+    requiresWord?: boolean;
 };
 
 /** Where the Create dialog lists files, and whether creating the task should copy one. */
@@ -791,12 +793,14 @@ export function getActionFilePlan(
         return {
             sourceFolders: [SHAREPOINT_ARTICLE_FOLDERS.original, SHAREPOINT_ARTICLE_FOLDERS.firstProof],
             destFolder: SHAREPOINT_ARTICLE_FOLDERS.firstProof,
+            requiresWord: true,
         };
     }
     if ((action as string) === '二校') {
         return {
             sourceFolders: [SHAREPOINT_ARTICLE_FOLDERS.firstProof, SHAREPOINT_ARTICLE_FOLDERS.secondProof],
             destFolder: SHAREPOINT_ARTICLE_FOLDERS.secondProof,
+            requiresWord: true,
         };
     }
     if ((action as string) === '美编') {
@@ -804,6 +808,7 @@ export function getActionFilePlan(
             sourceFolders: [SHAREPOINT_ARTICLE_FOLDERS.secondProof],
             fallbackFolders: [SHAREPOINT_ARTICLE_FOLDERS.firstProof],
             destFolder: SHAREPOINT_ARTICLE_FOLDERS.artEditor,
+            requiresWord: true,
         };
     }
     if ((action as string) === '语审') {
@@ -1123,6 +1128,24 @@ function getEditorNameForAction(
     return isEnglishOnly
         ? `${editorLookup.title} ${prettyName}`
         : `${prettyName}${editorLookup.title}`;
+}
+
+/** Name placed in `{editor}`, or the unset marker the template shows before a choice. */
+export function editorNameInTemplate(editor: string, combined: ICombinedOpsAndFreeCampData): string {
+    return getEditorNameForAction(editor, combined) || editor.trim() || 'EDITOR NOTSET';
+}
+
+/** Change the salutation. EDITOR NOTSET only appears as the unset marker. A real name can also be in the article. */
+export function replaceTemplateEditorName(html: string, fromName: string, toName: string): string {
+    if (!html || !fromName || fromName === toName) return html;
+    if (fromName === 'EDITOR NOTSET') return html.replaceAll(fromName, toName);
+    const pairs: Array<[string, string]> = [
+        [`亲爱的${fromName}`, `亲爱的${toName}`],
+        [`亲爱的 ${fromName}`, `亲爱的 ${toName}`],
+        [`Dear ${fromName}`, `Dear ${toName}`],
+        [`dear ${fromName}`, `dear ${toName}`],
+    ];
+    return pairs.reduce((text, [from, to]) => text.replaceAll(from, to), html);
 }
 
 /** `{voice}` in a template becomes 男 or 女 from 称呼; other titles leave the choice to the editor. */

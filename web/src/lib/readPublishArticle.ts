@@ -76,11 +76,11 @@ async function listPublishFiles(msToken: string, mainFolder: string): Promise<Si
     return listMatchingSubfolderFiles(msToken, mainFolder, /4\s*publish/i);
 }
 
-async function extractPdfText(buffer: ArrayBuffer): Promise<string> {
+export async function extractPdfText(buffer: ArrayBuffer, pageLimit = 8): Promise<string> {
     const task = getDocument({ data: new Uint8Array(buffer) });
     const pdf = await task.promise;
     const pages: string[] = [];
-    const maxPages = Math.min(pdf.numPages, 8);
+    const maxPages = Math.min(pdf.numPages, pageLimit);
     for (let i = 1; i <= maxPages; i++) {
         const page = await pdf.getPage(i);
         const content = await page.getTextContent();
